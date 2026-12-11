@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
+import pytest
+
 from trader_ai import pregao as pregao_mod
 
 
@@ -57,9 +59,21 @@ def test_alvo_desconta_o_custo_por_contrato():
     assert p.resultado_reais < bruto
 
 
-def test_resultado_em_r_usa_o_risco_do_proprio_sinal():
+def test_resultado_em_r_usa_o_risco_do_proprio_sinal_e_desconta_custo():
+    """O R do extrato é LÍQUIDO — mesma base do dinheiro logo ao lado.
+
+    Este teste exigia `1465/580` (bruto) e passava enquanto `resultado_reais`, na mesma
+    tela, já vinha com custo descontado. Duas colunas chamadas de resultado em bases
+    contábeis diferentes — o defeito de fundo que docs/ESTUDOS.md §8 documenta.
+    """
+    from trader_ai.instrumentos import resolver
+
+    inst = resolver("WIN")
     p = pregao_mod.montar("WIN", [_sinal()], date(2026, 8, 7))
-    assert p.entradas[0].resultado_r == 1465.0 / 580.0
+
+    bruto = 1465.0 / 580.0
+    assert p.entradas[0].resultado_r == pytest.approx(bruto - inst.custo_em_r(580.0))
+    assert p.entradas[0].resultado_r < bruto, "o custo tem que aparecer no R, não só no R$"
 
 
 def test_acionado_em_curso_nao_conta_resultado():

@@ -14,6 +14,7 @@ import pytest
 from trader_ai import contexto as ctx_mod
 from trader_ai.contexto import janela_de, opera_agora
 from trader_ai.indicadores import atr, ema, sma
+from trader_ai.limiares import PADRAO
 from trader_ai.tipos import Candle, Serie, Tendencia, Timeframe
 
 TS = datetime(2026, 8, 5, 10, 0)
@@ -84,6 +85,43 @@ def test_serie_lateral_e_lida_como_lateral():
     ctx = ctx_mod.ler(serie, len(serie) - 1)
     assert ctx.tendencia is Tendencia.LATERAL
     assert ctx.forca_tendencia == 0.0
+
+
+def test_adx_bruto_fica_disponivel_e_na_escala_do_limiar():
+    """`forca_tendencia` e `adx` são escalas diferentes, e a tela precisa das duas.
+
+    Foi confundi-las que produziu a primeira incoerência que a camada de IA apontou: o
+    painel mostrava `ADX: 10% de força · abaixo de 20 vira LATERAL` num timeframe
+    rotulado como tendência de alta. Comparar 10 com 20 dá contradição; comparar o ADX
+    bruto com 20 dá a verdade.
+    """
+    serie = serie_em_alta()
+    ctx = ctx_mod.ler(serie, len(serie) - 1)
+    assert ctx.tendencia is not Tendencia.LATERAL
+    assert ctx.adx >= PADRAO.adx_lateral_max
+    assert ctx.adx > 1.0  # não é fração: é o ADX que a plataforma do usuário mostra
+
+
+def test_forca_e_reconstruivel_a_partir_do_adx():
+    """A conta exibida na tela tem que fechar na mão, do ADX medido até a força.
+
+    Se este teste quebrar, a fórmula de `raciocinio._formula_da_forca` passa a exibir uma
+    aritmética que não bate com o número ao lado — e a próxima auditoria de coerência vai
+    reclamar da correção em vez do defeito.
+    """
+    for serie in (serie_em_alta(), serie_em_baixa()):
+        ctx = ctx_mod.ler(serie, len(serie) - 1)
+        bruta = min(1.0, max(0.0, (ctx.adx - PADRAO.adx_lateral_max) / 20.0))
+        assert ctx.forca_tendencia == pytest.approx(bruta * ctx.concordancia)
+
+
+def test_lateral_distingue_falta_de_forca_de_indefinicao():
+    """Os dois motivos de LATERAL não são o mesmo, e a tela diz qual foi."""
+    ctx = ctx_mod.ler(serie_lateral(), len(serie_lateral()) - 1)
+    assert ctx.tendencia is Tendencia.LATERAL
+    assert ctx.concordancia == 0.0
+    # ADX baixo é o motivo aqui — não discordância entre médias e estrutura.
+    assert ctx.adx < PADRAO.adx_lateral_max
 
 
 def test_historico_curto_nao_afirma_tendencia():

@@ -810,3 +810,142 @@ def test_calibracao_ignora_amostra_insuficiente():
     finally:
         padroes.CALIBRACAO.clear()
         padroes.CALIBRACAO.update(anterior)
+
+
+# ---------------------------------------------------------------------------
+# Candle em formação nunca vira sinal
+# ---------------------------------------------------------------------------
+
+
+def test_somente_fechados_corta_o_candle_vivo():
+    """O caso de 10/08/2026: dois sinais opostos do mesmo candle das 15h25.
+
+    Às 15h28 ele tinha cara de Estrela Cadente e o motor vendeu; às 15h30 fechou como
+    Marubozu de Alta e o motor comprou. As duas ordens estopadas. A Estrela Cadente nunca
+    existiu — era o candle pela metade.
+    """
+    from datetime import datetime as dt
+
+    from trader_ai import multitimeframe as m
+    from trader_ai.tipos import Candle, Serie, Timeframe
+
+    candles = [
+        Candle(dt(2026, 8, 10, 15, 15), 5143.0, 5143.5, 5142.0, 5143.0, 289.0),
+        Candle(dt(2026, 8, 10, 15, 20), 5142.5, 5143.5, 5141.5, 5142.0, 299.0),
+        Candle(dt(2026, 8, 10, 15, 25), 5142.0, 5143.0, 5142.0, 5143.0, 254.0),
+    ]
+    serie = Serie("WDO", Timeframe.M5, candles)
+
+    # 15h28: o candle das 15h25 ainda está vivo (fecha 15h30).
+    vivo = m.somente_fechados(serie, agora=dt(2026, 8, 10, 15, 28))
+    assert len(vivo) == 2
+    assert vivo[len(vivo) - 1].ts == dt(2026, 8, 10, 15, 20)
+
+    # 15h30: fechou, entra.
+    fechado = m.somente_fechados(serie, agora=dt(2026, 8, 10, 15, 30))
+    assert len(fechado) == 3
+
+
+def test_somente_fechados_respeita_a_duracao_do_timeframe():
+    """Em 60min o candle das 15h só fecha às 16h — o de 5min já fechou muito antes."""
+    from datetime import datetime as dt
+
+    from trader_ai import multitimeframe as m
+    from trader_ai.tipos import Candle, Serie, Timeframe
+
+    c = [Candle(dt(2026, 8, 10, 15, 0), 100.0, 101.0, 99.0, 100.5, 10.0)]
+    agora = dt(2026, 8, 10, 15, 30)
+    assert len(m.somente_fechados(Serie("WDO", Timeframe.M5, c), agora)) == 1
+    assert len(m.somente_fechados(Serie("WDO", Timeframe.H1, c), agora)) == 0
+
+
+def test_somente_fechados_nao_quebra_com_serie_vazia():
+    from datetime import datetime as dt
+
+    from trader_ai import multitimeframe as m
+    from trader_ai.tipos import Serie, Timeframe
+
+    vazia = Serie("WDO", Timeframe.M5, [])
+    assert len(m.somente_fechados(vazia, agora=dt(2026, 8, 10, 15, 30))) == 0
+
+
+def test_analisar_nunca_ve_o_candle_em_formacao():
+    """A poda mora no `analisar()`, não em quem chama.
+
+    Nasceu na rota HTTP `/analisar` e isso deixava aberto o buraco que importa: o coletor
+    — quem de fato emite sinal em produção — importa a função direto do pipeline e nunca
+    passa pela rota. A proteção valia só para o caminho que ninguém usa para operar.
+    """
+    import inspect
+    from datetime import datetime as dt
+
+    from trader_ai import pipeline
+    from trader_ai.tipos import Candle, Serie, Timeframe
+
+    assert "somente_fechados" in inspect.getsource(pipeline.analisar)
+
+    # E o coletor tem que continuar chamando `analisar`, não `analisar_candle` direto —
+    # senão ele contornaria a poda de novo por outro caminho.
+    from trader_ai import coletor
+
+    fonte = inspect.getsource(coletor)
+    assert "analisar(serie" in fonte
+    assert "analisar_candle(" not in fonte
+
+    # O candle vivo sai mesmo com série mínima.
+    candles = [
+        Candle(dt(2026, 8, 13, 10, 0), 100.0, 101.0, 99.0, 100.5, 10.0),
+        Candle(dt(2026, 8, 13, 10, 5), 100.5, 102.0, 100.0, 101.5, 12.0),
+    ]
+    serie = Serie("WDO", Timeframe.M5, candles)
+    from trader_ai import multitimeframe as m
+
+    assert len(m.somente_fechados(serie, agora=dt(2026, 8, 13, 10, 7))) == 1
+
+
+def test_todos_os_timeframes_emitem_sinal():
+    """Durante meses só o de 5min emitia. Em 13/08 os tempos maiores produziram 23
+    detecções nunca avaliadas para entrada — não eram cópias do gatilho de 5min."""
+    import inspect
+
+    from trader_ai import coletor
+
+    fonte = inspect.getsource(coletor)
+    # Mira na EMISSÃO, não em qualquer uso de M5: o fluxo tick a tick é colhido só no
+    # gatilho operacional de propósito (em 60min a janela de ticks seria de dias), e esse
+    # `if tf is Timeframe.M5` é legítimo.
+    emissao = fonte.split("analisar(serie")[0].split("Todos os timeframes emitem")[-1]
+    assert "if tf is Timeframe.M5:" not in emissao, "o gatilho voltou a ser só o de 5min"
+    assert "quantos = {" in fonte, "cada timeframe precisa da própria janela de reavaliação"
+    assert "gravar_fluxo" in fonte, "o coletor parou de colher fluxo"
+
+
+def test_limites_de_risco_valem_no_caminho_ao_vivo():
+    """Perda diária e teto de trades só freavam o backtest.
+
+    O caminho ao vivo chamava `montar()` sem `estado`, então o motor seguia emitindo
+    depois do sétimo trade e depois de estourar a perda do dia. Os dois freios existiam
+    em `EstadoDoDia` e não freavam nada em produção.
+    """
+    import inspect
+
+    from trader_ai import coletor, pipeline
+
+    assert "estado" in inspect.signature(pipeline.analisar).parameters
+    assert "estado" in inspect.signature(pipeline.analisar_candle).parameters
+
+    fonte = inspect.getsource(coletor)
+    assert "estado_do_dia" in fonte, "o coletor voltou a operar sem limite de risco"
+    assert "estado=estado" in fonte
+
+
+def test_estado_do_dia_sai_do_banco_e_nao_da_memoria():
+    """Um limite de risco que zera quando o processo cai não é limite. O coletor
+    reinicia, o container reinicia — o operador não."""
+    import inspect
+
+    from trader_ai import persistencia
+
+    fonte = inspect.getsource(persistencia.estado_do_dia)
+    assert "FROM sinais" in fonte
+    assert "valor_ponto" in fonte, "resultado tem que virar reais pelo instrumento certo"

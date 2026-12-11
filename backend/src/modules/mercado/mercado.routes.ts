@@ -24,6 +24,32 @@ const candlesQuery = z.object({
   ate: z.coerce.date().optional(),
 });
 
+/**
+ * O funil de setups recentes, em todos os tempos gráficos.
+ *
+ * Não é lista de entradas alternativas: um setup que morreu no corte foi MEDIDO e
+ * recusado pelo motor, não é oportunidade perdida. A tela precisa manter essa distinção.
+ */
+/**
+ * Os preços que o pregão inteiro observa. Não são indicadores — são pontos de Schelling:
+ * funcionam porque muita gente os enxerga ao mesmo tempo e coloca ordem neles.
+ */
+mercadoRoutes.get(
+  '/regua',
+  assincrono(async (req, res) => {
+    const ativo = typeof req.query.ativo === 'string' ? req.query.ativo : 'WDO';
+    res.json(await ia.regua(ativo));
+  }),
+);
+
+mercadoRoutes.get(
+  '/vigilancia',
+  assincrono(async (req, res) => {
+    const ativo = typeof req.query.ativo === 'string' ? req.query.ativo : 'WDO';
+    res.json(await ia.vigilancia(ativo));
+  }),
+);
+
 mercadoRoutes.get(
   '/candles',
   autenticar,

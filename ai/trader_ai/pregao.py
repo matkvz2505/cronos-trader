@@ -157,7 +157,7 @@ def montar(
         if pontos is not None and status in STATUS_ENCERRADOS:
             custo = inst.custo_total(contratos)
             reais = inst.reais(pontos, contratos) - custo
-            r = (pontos / risco) if risco > 0 else 0.0
+            r = inst.resultado_em_r(pontos, risco)
             resultado_reais += reais
             resultado_r += r
             custo_total += custo

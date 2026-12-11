@@ -230,3 +230,132 @@ def test_o_peso_volta_se_alguem_remedir():
     lim = replace(PADRAO, usar_peso_horario=True)
     ctx = ctx_mod.ler(Serie("WDO", Timeframe.M5, candles), 0, lim)
     assert ctx.peso_horario == 1.15
+
+
+# ---------------------------------------------------------------------------
+# 5. A remedição do peso de janela — calibrado no treino, não escrito à mão
+# ---------------------------------------------------------------------------
+
+
+def _resultado_com_janelas(por_janela: dict[str, tuple[int, float]]):
+    """Um `Resultado` sintético com `n` operações e expectância por janela."""
+    from trader_ai.backtest import Estatistica, Resultado
+    from trader_ai.tipos import Timeframe
+
+    r = Resultado(ativo="WDO", timeframe=Timeframe.M5)
+    for rotulo, (n, expectancia) in por_janela.items():
+        r.por_janela[rotulo] = Estatistica(
+            padrao_id=rotulo, nome=rotulo, n=n, soma_r=expectancia * n
+        )
+    return r
+
+
+def test_peso_de_janela_sai_da_expectancia_medida():
+    from trader_ai import contexto as ctx_mod
+    from trader_ai.backtest import calibrar_janelas
+
+    ctx_mod.CALIBRACAO_JANELA.clear()
+    medido = calibrar_janelas(_resultado_com_janelas({"manha": (40, 0.20)}))
+    # peso = 1 + k(1.0) x 0.20
+    assert medido["manha"] == pytest.approx(1.20)
+    ctx_mod.CALIBRACAO_JANELA.clear()
+
+
+def test_janela_com_amostra_pequena_nao_vira_peso():
+    """Expectância sobre 5 operações não é evidência de que aquele horário vale mais."""
+    from trader_ai import contexto as ctx_mod
+    from trader_ai.backtest import calibrar_janelas
+
+    ctx_mod.CALIBRACAO_JANELA.clear()
+    medido = calibrar_janelas(_resultado_com_janelas({"almoco": (5, 0.90)}))
+    assert medido == {}
+    ctx_mod.CALIBRACAO_JANELA.clear()
+
+
+def test_peso_medido_e_travado_entre_piso_e_teto():
+    """Uma janela com 31 trades e −0,8R é azar medido, não prova de que ela vale 0,2x."""
+    from trader_ai import contexto as ctx_mod
+    from trader_ai.backtest import calibrar_janelas
+
+    ctx_mod.CALIBRACAO_JANELA.clear()
+    medido = calibrar_janelas(
+        _resultado_com_janelas({"almoco": (31, -0.80), "tarde": (31, 0.90)})
+    )
+    assert medido["almoco"] == pytest.approx(PADRAO.peso_janela_piso)
+    assert medido["tarde"] == pytest.approx(PADRAO.peso_janela_teto)
+    ctx_mod.CALIBRACAO_JANELA.clear()
+
+
+def test_janela_sem_medicao_vale_um_e_nao_o_palpite():
+    """O ponto inteiro da remedição.
+
+    Cair no peso escrito à mão quando falta medição traria de volta pela porta dos fundos
+    os números presos à janela errada — e produziria um vetor metade evidência, metade
+    artefato, sem nada na tela dizendo qual peso é qual.
+    """
+    from datetime import datetime
+
+    from trader_ai import contexto as ctx_mod
+    from trader_ai.tipos import Candle, Serie, Timeframe
+
+    candles = [
+        Candle(
+            ts=datetime(2026, 8, 10, 10, 0),  # janela "manha", palpite 1.15
+            abertura=100.0,
+            maxima=101.0,
+            minima=99.0,
+            fechamento=100.5,
+            volume=10.0,
+        )
+    ]
+    lim = replace(PADRAO, usar_peso_janela_medido=True)
+
+    ctx_mod.CALIBRACAO_JANELA.clear()
+    ctx = ctx_mod.ler(Serie("WDO", Timeframe.M5, candles), 0, lim)
+    assert ctx.peso_horario == 1.0, "sem medição o peso é neutro, nunca o palpite"
+
+    ctx_mod.CALIBRACAO_JANELA["manha"] = 1.08
+    ctx = ctx_mod.ler(Serie("WDO", Timeframe.M5, candles), 0, lim)
+    assert ctx.peso_horario == pytest.approx(1.08)
+    ctx_mod.CALIBRACAO_JANELA.clear()
+
+
+def test_medido_ganha_do_palpite_quando_os_dois_estao_ligados():
+    from datetime import datetime
+
+    from trader_ai import contexto as ctx_mod
+    from trader_ai.tipos import Candle, Serie, Timeframe
+
+    candles = [
+        Candle(
+            ts=datetime(2026, 8, 10, 10, 0),
+            abertura=100.0,
+            maxima=101.0,
+            minima=99.0,
+            fechamento=100.5,
+            volume=10.0,
+        )
+    ]
+    lim = replace(PADRAO, usar_peso_horario=True, usar_peso_janela_medido=True)
+    ctx_mod.CALIBRACAO_JANELA["manha"] = 0.92
+    ctx = ctx_mod.ler(Serie("WDO", Timeframe.M5, candles), 0, lim)
+    assert ctx.peso_horario == pytest.approx(0.92)
+    ctx_mod.CALIBRACAO_JANELA.clear()
+
+
+def test_walk_forward_nao_vaza_calibracao_de_janela():
+    """O global tem que voltar como estava, senão um experimento contamina o seguinte.
+
+    É o mesmo cuidado que `padroes.CALIBRACAO` já exigia — e o motivo de `experimento.py`
+    salvar e restaurar os dois.
+    """
+    from trader_ai import backtest as bt
+    from trader_ai import contexto as ctx_mod
+
+    from .test_raciocinio import _serie_m5
+
+    ctx_mod.CALIBRACAO_JANELA.clear()
+    ctx_mod.CALIBRACAO_JANELA["sentinela"] = 1.23
+    bt.walk_forward(_serie_m5(1200), janelas=3, capital=20_000.0)
+    assert ctx_mod.CALIBRACAO_JANELA == {"sentinela": 1.23}
+    ctx_mod.CALIBRACAO_JANELA.clear()

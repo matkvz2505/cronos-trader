@@ -69,6 +69,20 @@ class LeituraTimeframe:
     alinhamento: float
     contas: list[Conta] = field(default_factory=list)
 
+    momento: str = ""
+    """Timestamp do candle que esta linha leu — e ele **não** é sempre o mais recente.
+
+    Nos timeframes de viés a linha lê o último candle **fechado**, que é o mesmo que
+    `multitimeframe.calcular_vies` usa. Ler `len - 1` aqui era mais intuitivo e produzia
+    uma tela que se contradizia: às 15h32 o candle de 60min em formação (o das 15h) podia
+    marcar alta enquanto o viés, lendo o das 14h — o último fechado, porque a regra 2
+    proíbe olhar candle em formação —, escrevia `60min=lateral`. Dois rótulos para o
+    mesmo timeframe, na mesma tela, ambos "certos".
+
+    O painel existe para explicar a decisão. Se ele lê um candle que a decisão não leu,
+    ele explica outra coisa.
+    """
+
 
 @dataclass(frozen=True, slots=True)
 class Vigilancia:
@@ -118,8 +132,48 @@ class Raciocinio:
     veredito: str = ""
 
 
+def _formula_da_forca(ctx: Contexto, lim: Limiares) -> str:
+    """De onde sai `forca_tendencia`, escrita na escala do ADX.
+
+    Existe por causa de uma contradição real na tela. O painel mostrava
+    `ADX: 10% de força · abaixo de 20 o contexto vira LATERAL` e, na aba ao lado,
+    `15min: alta`. São duas escalas com um rótulo só: os 10% são força normalizada, o 20
+    é ADX bruto. Quem lê — inclusive a camada de IA, que apontou isso na primeira
+    chamada que fez — compara 10 com 20 e conclui que o motor está se contradizendo.
+
+    O motor não estava: 10% de força correspondia a um ADX de ~22, acima do limiar. Mas
+    um número que exige essa reconstrução para não parecer erro é um número mal
+    apresentado. Agora a conta fecha na mão, do ADX medido até a força exibida.
+    """
+    wilder = f"Wilder {lim.adx_periodo}"
+    if ctx.tendencia is Tendencia.LATERAL:
+        if ctx.adx < lim.adx_lateral_max:
+            return (
+                f"{wilder} · {ctx.adx:.1f} abaixo do limiar {lim.adx_lateral_max:.0f} "
+                "— lateral por falta de força"
+            )
+        # Citar o limiar aqui convidaria de volta exatamente a leitura errada
+        # ("ADX 31, limiar 20, e diz lateral?"): quando as duas confirmações discordam,
+        # o limiar não é o motivo, e o motivo verdadeiro é o que a linha precisa dizer.
+        return (
+            f"{wilder} · {ctx.adx:.1f} tem força, mas médias e estrutura de Dow apontam "
+            "para lados opostos — lateral por indefinição, não por ADX"
+        )
+
+    bruta = min(1.0, max(0.0, (ctx.adx - lim.adx_lateral_max) / 20.0))
+    conta = f"força = ({ctx.adx:.1f} − {lim.adx_lateral_max:.0f}) ÷ 20 = {bruta:.0%}"
+    if ctx.concordancia < 1.0:
+        conta += (
+            f", × {ctx.concordancia:.1f} = {ctx.forca_tendencia:.0%} — só uma das duas "
+            "confirmações (médias / estrutura de Dow) aponta direção"
+        )
+    else:
+        conta += " — médias e estrutura de Dow concordam"
+    return f"{wilder} · limiar de lateralidade {lim.adx_lateral_max:.0f} · {conta}"
+
+
 def _contas_do_timeframe(
-    serie: Serie, i: int, ctx: Contexto, regime: medias_mod.RegimeMedias
+    serie: Serie, i: int, ctx: Contexto, regime: medias_mod.RegimeMedias, lim: Limiares
 ) -> list[Conta]:
     """Os números que sustentam a leitura daquele timeframe."""
     contas: list[Conta] = []
@@ -186,15 +240,18 @@ def _contas_do_timeframe(
             )
         )
 
+    # O valor exibido é o ADX **bruto**, na mesma escala do limiar contra o qual ele é
+    # comparado. Mostrar aqui a força normalizada (0..1) ao lado da frase "abaixo de 20 é
+    # LATERAL" era comparar 10 com 20 e dar razão a quem achasse o motor incoerente.
     contas.append(
         Conta(
-            rotulo="ADX",
-            valor=f"{ctx.forca_tendencia:.0%} de força",
-            formula="Wilder 14; abaixo de 20 o contexto vira LATERAL",
+            rotulo=f"ADX ({lim.adx_periodo})",
+            valor=f"{ctx.adx:.1f}",
+            formula=_formula_da_forca(ctx, lim),
             veredito=(
                 "sem tendência — padrão de reversão não tem o que reverter"
                 if ctx.tendencia is Tendencia.LATERAL
-                else f"tendência de {ctx.tendencia.value}"
+                else f"tendência de {ctx.tendencia.value} · força {ctx.forca_tendencia:.0%}"
             ),
             tom="contrario" if ctx.tendencia is Tendencia.LATERAL else "favoravel",
         )
@@ -350,8 +407,20 @@ def ler(
         serie_tf = series.get(tf)
         if serie_tf is None or len(serie_tf) < limiares.tendencia_min_candles:
             continue
-        j = len(serie_tf) - 1
-        ctx_tf = ctx_mod.ler(serie_tf, j, lim.para_timeframe(tf))
+        # Qual candle esta linha lê. No gatilho é o mais recente — é ele que o motor
+        # acabou de avaliar. Nos timeframes de viés é o último **fechado**, o mesmo que
+        # `calcular_vies` logo abaixo vai usar. Ver o docstring de `LeituraTimeframe.momento`:
+        # ler `len - 1` nos maiores fazia a tabela e o viés discordarem sobre o mesmo
+        # timeframe, porque um lia o candle em formação e o outro não.
+        j = (
+            len(serie_tf) - 1
+            if tf is Timeframe.M5
+            else multitimeframe.indice_fechado_em(serie_tf, base[i].ts)
+        )
+        if j is None or j < limiares.tendencia_min_candles:
+            continue
+        lim_tf = lim.para_timeframe(tf)
+        ctx_tf = ctx_mod.ler(serie_tf, j, lim_tf)
         regime = medias_mod.ler(serie_tf, j, ctx_tf.atr)
         leituras.append(
             LeituraTimeframe(
@@ -363,7 +432,8 @@ def ler(
                 regime_medias=regime.descricao,
                 direcao_medias=regime.direcao.value,
                 alinhamento=round(regime.alinhamento, 2),
-                contas=_contas_do_timeframe(serie_tf, j, ctx_tf, regime),
+                contas=_contas_do_timeframe(serie_tf, j, ctx_tf, regime, lim_tf),
+                momento=serie_tf[j].ts.isoformat(),
             )
         )
 
@@ -487,6 +557,7 @@ def para_dict(r: Raciocinio) -> dict:
                 "regimeMedias": t.regime_medias,
                 "direcaoMedias": t.direcao_medias,
                 "alinhamento": t.alinhamento,
+                "momento": t.momento,
                 "contas": [
                     {
                         "rotulo": c.rotulo,

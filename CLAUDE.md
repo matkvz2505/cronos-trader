@@ -112,6 +112,31 @@ errado.
 honesta de acerto é `confiabilidade`, e ela só vira número medido depois do backtest, com
 amostra ≥ 30. Nunca apresente prior do ebook como evidência.
 
+E **medição é sempre por ativo.** `/sinais/desempenho` aceita `?ativo=` e, sem ele, soma
+WIN e WDO no mesmo balde — a tela de alertas exibia esse agregado colado num alerta de WDO
+como se fosse a medição em WDO. São mercados diferentes: um padrão que paga no dólar e
+destrói no índice sai com média morna e passa no filtro nos dois. O parâmetro sempre
+existiu; ninguém o usava. Qualquer tela que escreva "acerto do padrão" tem que dizer **em
+qual ativo**, e o mapa de medições deve ser chaveado por `ativo:padraoId`.
+
+**7. Número exibido ao lado de um limiar tem que estar na escala do limiar.** O painel
+mostrava `ADX: 10% de força · abaixo de 20 o contexto vira LATERAL` numa linha rotulada
+como tendência de alta. São duas grandezas sob um rótulo só: os 10% são
+`forca_tendencia` (0..1), o 20 é ADX bruto. Quem lê compara 10 com 20 e conclui que o
+motor se contradiz — foi a primeira coisa que a camada de IA apontou quando finalmente
+foi ligada, e estava certa em apontar. O motor não errava: 10% de força era um ADX de 22.
+Por isso `Contexto` carrega **`adx` e `forca_tendencia` separados**, e `concordancia`
+registra o desconto de 0,6, sem o qual a conta exibida não fecha na mão.
+
+Num produto cujo diferencial é *mostrar a conta*, número que exige reconstrução mental
+para não parecer erro é defeito, mesmo com o motor certo.
+
+**8. O painel lê o mesmo candle que a decisão leu.** A tabela de timeframes lia `len - 1`
+enquanto `calcular_vies` lia `indice_fechado_em` — porque candle em formação contém futuro
+(regra 2). Às 14h o WDO marcava força 6% na linha de 60min e 17% no viés ao lado: dois
+números para o mesmo timeframe, na mesma tela, ambos "certos". `LeituraTimeframe.momento`
+diz qual candle a linha leu, e existe para que essa divergência não volte em silêncio.
+
 ## Comandos
 
 O dono roda os comandos. Claude edita código e documenta o comando.
@@ -131,7 +156,7 @@ O dono roda os comandos. Claude edita código e documenta o comando.
 # --- motor ---
 cd ai
 pip install -e ".[dev,servico,mt5]"
-pytest -o addopts=                                       # 320 testes, sem rede
+pytest -o addopts=                                       # 405 testes, sem rede
 ruff check trader_ai tests scripts
 python scripts/gerar_amostra.py --ativo WIN --dias 60    # dados sintéticos
 python scripts/importar_csv.py dados/WIN_M5.csv --ativo WIN --tf M5 --analisar

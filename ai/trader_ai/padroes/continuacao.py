@@ -24,6 +24,130 @@ from ..tipos import Candle, Contexto, Direcao, Familia, Tendencia
 from .base import PRIOR_BAIXA, PRIOR_NEUTRO, padrao
 
 # ===========================================================================
+# Pullback à média — NÃO É DO EBOOK
+# ===========================================================================
+#
+# Os oito padrões abaixo vêm do ebook. Estes dois não, e a razão é medida.
+#
+# O catálogo do ebook foi escrito para gráfico diário, onde existe gap entre pregões.
+# Trazido para 5 minutos, seis dos oito padrões de continuação viram letra morta:
+# `gap_extremo_alta` exige que o range inteiro do candle fique acima da máxima do
+# anterior, e dentro de um pregão contínuo a abertura de um candle É o fechamento do
+# anterior. A condição não é rara, é aritmeticamente impossível. Contado em 120.000
+# candles de WIN e WDO: **zero ocorrências** de linha de separação, gap tasuki e linhas
+# brancas. Só o Strike dispara, 7 a 29 vezes.
+#
+# A consequência aparece em cascata:
+#
+#   catálogo         45 reversão · 8 continuação · 7 isolado
+#   em tendência de alta (WDO)   4.513 detecções de baixa · 142 de alta
+#   operações do backtest        WDO 92% contra a tendência · WIN 98%
+#
+# Padrão de reversão numa alta é, por definição, de venda. Sem continuação viva, o motor
+# fica estruturalmente vendido em mercado que sobe — e em 10/08/2026, num dia de WDO que
+# subiu 37 pontos, ele emitiu três vendas e nenhuma compra.
+#
+# Estes dois detectores existem para o motor conseguir formular a entrada a favor. Se ela
+# vale a pena é outra pergunta, e quem responde é o `experimento.py` nos dois ativos —
+# não este comentário.
+
+
+@padrao(
+    id="pullback_media_alta",
+    nome="Pullback à Média (Alta)",
+    familia=Familia.CONTINUACAO,
+    direcao=Direcao.ALTA,
+    n_candles=3,
+    confiabilidade=PRIOR_NEUTRO,
+    pagina=0,
+    fora_do_ebook=True,
+    tendencia=Tendencia.ALTA,
+    observacao=(
+        "NÃO É DO EBOOK. Acrescentado em 10/08/2026 porque a família de continuação do "
+        "ebook depende de gap e morre em intraday — 6 de 8 detectores com zero ocorrências "
+        "em 120.000 candles. Sem ele o motor não tem como comprar uma tendência de alta. "
+        "Prior neutro de propósito: não há autoridade de livro por trás, e a "
+        "confiabilidade tem que vir do backtest."
+    ),
+)
+def pullback_media_alta(janela: list[Candle], ctx: Contexto, lim: Limiares) -> float | None:
+    """Numa alta, o preço respira até a média de condução e retoma.
+
+    Três candles: os dois primeiros são o recuo, o terceiro é a retomada. A média não vem
+    da janela — vem do `Contexto`, porque o detector só enxerga os candles que recebe.
+
+    O que separa isto de "comprar qualquer queda" são as duas bordas: o recuo precisa
+    **chegar** à EMA(9) (senão não houve pullback, o preço só andou) e precisa **não
+    furar** a SMA(21) com folga (senão não é respiro, é possível virada).
+    """
+    if ctx.ema_rapida is None or ctx.media_vies is None or ctx.atr <= 0:
+        return None
+
+    recuo_a, recuo_b, retomada = janela
+    fundo_do_recuo = min(recuo_a.minima, recuo_b.minima)
+
+    return combinar(
+        # Tocou a média de condução — de cima, ou furando de leve.
+        satisfaz_max(
+            abs(fundo_do_recuo - ctx.ema_rapida) / ctx.atr,
+            lim.pullback_toque_atr,
+            lim.pullback_toque_atr,
+        ),
+        # Mas não afundou na média de viés: aí deixou de ser recuo.
+        satisfaz(fundo_do_recuo >= ctx.media_vies - lim.pullback_ruptura_atr * ctx.atr),
+        # A retomada é um candle comprador que fecha acima da média de condução…
+        satisfaz(retomada.e_alta),
+        satisfaz(retomada.fechamento > ctx.ema_rapida),
+        # …e acima do recuo, senão não retomou nada.
+        satisfaz(retomada.fechamento > max(recuo_a.fechamento, recuo_b.fechamento)),
+        # Fechando na parte de cima do próprio range — força, não indecisão.
+        satisfaz_max(
+            1.0 - retomada.posicao_fechamento,
+            1.0 - lim.pullback_retomada_pct_min,
+            1.0 - lim.pullback_retomada_pct_min,
+        ),
+    )
+
+
+@padrao(
+    id="pullback_media_baixa",
+    nome="Pullback à Média (Baixa)",
+    familia=Familia.CONTINUACAO,
+    direcao=Direcao.BAIXA,
+    n_candles=3,
+    confiabilidade=PRIOR_NEUTRO,
+    pagina=0,
+    fora_do_ebook=True,
+    tendencia=Tendencia.BAIXA,
+    observacao="NÃO É DO EBOOK. Espelho de `pullback_media_alta` — ver a nota de lá.",
+)
+def pullback_media_baixa(janela: list[Candle], ctx: Contexto, lim: Limiares) -> float | None:
+    """Numa baixa, o preço repica até a média de condução e retoma a queda."""
+    if ctx.ema_rapida is None or ctx.media_vies is None or ctx.atr <= 0:
+        return None
+
+    repique_a, repique_b, retomada = janela
+    topo_do_repique = max(repique_a.maxima, repique_b.maxima)
+
+    return combinar(
+        satisfaz_max(
+            abs(topo_do_repique - ctx.ema_rapida) / ctx.atr,
+            lim.pullback_toque_atr,
+            lim.pullback_toque_atr,
+        ),
+        satisfaz(topo_do_repique <= ctx.media_vies + lim.pullback_ruptura_atr * ctx.atr),
+        satisfaz(retomada.e_baixa),
+        satisfaz(retomada.fechamento < ctx.ema_rapida),
+        satisfaz(retomada.fechamento < min(repique_a.fechamento, repique_b.fechamento)),
+        satisfaz_max(
+            retomada.posicao_fechamento,
+            1.0 - lim.pullback_retomada_pct_min,
+            1.0 - lim.pullback_retomada_pct_min,
+        ),
+    )
+
+
+# ===========================================================================
 # Linha de Separação — p.19
 # ===========================================================================
 

@@ -52,6 +52,7 @@ def analisar_candle(
     capital: float,
     lim: Limiares,
     conjunto: dict | None = None,
+    estado=None,
 ) -> tuple[Contexto, list[Deteccao], Sinal | None, multitimeframe.Vies | None]:
     """Roda as seis camadas no candle `i`.
 
@@ -74,7 +75,7 @@ def analisar_candle(
         if not avaliacao.aprovado_com(lim):
             return ctx, deteccoes, None, vies
 
-    return ctx, deteccoes, montar(serie, i, avaliacao, ctx, capital, lim), vies
+    return ctx, deteccoes, montar(serie, i, avaliacao, ctx, capital, lim, estado), vies
 
 
 def analisar(
@@ -83,13 +84,25 @@ def analisar(
     lim: Limiares | None = None,
     ultimos: int | None = None,
     usar_multitimeframe: bool = True,
+    estado=None,
 ) -> Analise:
     """Varre a série (ou só os `ultimos` candles) e devolve tudo o que o motor viu.
 
     `ultimos` é o modo do tempo real: o coletor chama a cada ciclo e só precisa reavaliar
     o que chegou desde a última vez. Varrer 5.000 candles a cada 30 segundos seria
     desperdício puro.
+
+    **O candle em formação sai aqui, e não em quem chama.** A proteção nasceu na rota
+    `/analisar` do serviço HTTP e isso deixava o buraco mais importante aberto: o coletor
+    — que é quem de fato emite sinal em produção — importa `analisar` direto do pipeline e
+    nunca passa pela rota. A correção que valia só para a rota protegia o caminho que
+    ninguém usava para operar.
+
+    Ver `multitimeframe.somente_fechados` para o caso de 10/08 que originou a regra: um
+    candle pela metade parecia Estrela Cadente, o motor vendeu, e quinze minutos depois o
+    mesmo candle fechou Marubozu de Alta e ele comprou. As duas ordens estopadas.
     """
+    serie = multitimeframe.somente_fechados(serie)
     limiares = (lim or PADRAO).para_timeframe(serie.timeframe)
     conjunto = multitimeframe.montar_conjunto(serie) if usar_multitimeframe else {}
 
@@ -104,7 +117,9 @@ def analisar(
     ultimo_vies: multitimeframe.Vies | None = None
 
     for i in range(inicio, len(serie)):
-        ctx, achados, sinal, vies = analisar_candle(serie, i, capital, limiares, conjunto)
+        ctx, achados, sinal, vies = analisar_candle(
+            serie, i, capital, limiares, conjunto, estado
+        )
         ultimo_ctx = ctx
         if vies is not None:
             ultimo_vies = vies

@@ -135,10 +135,14 @@ def _porque(sinal: Sinal, avaliacao: Avaliacao) -> list[str]:
     razoes: list[str] = []
 
     if spec:
-        razoes.append(
-            f"{spec.nome}: {_leitura_do_padrao(spec.id)} "
-            f"(ebook p.{spec.pagina_ebook})"
+        # Padrão fora do ebook não ganha citação inventada: a procedência dele é o
+        # backtest, e dizer isso é mais honesto do que um "(ebook p.0)".
+        fonte = (
+            "sem página de ebook — padrão próprio, confiabilidade só por medição"
+            if spec.fora_do_ebook
+            else f"ebook p.{spec.pagina_ebook}"
         )
+        razoes.append(f"{spec.nome}: {_leitura_do_padrao(spec.id)} ({fonte})")
 
     for f in avaliacao.fatores:
         if f.multiplicador <= 1.0 or f.nome in {"horario", "mtf"}:

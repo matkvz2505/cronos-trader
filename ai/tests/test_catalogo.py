@@ -71,7 +71,14 @@ def test_ids_sao_unicos():
 def test_metadados_coerentes(spec):
     assert spec.n_candles >= 1
     assert 0.0 < spec.confiabilidade_ebook <= 1.0
-    assert spec.pagina_ebook > 0
+    # Ou cita uma página do ebook, ou se declara fora dele. O que não pode existir é
+    # padrão com página 0 sem dizer por quê — seria metadado esquecido passando por
+    # deliberado, e três telas imprimem essa página direto.
+    if spec.fora_do_ebook:
+        assert spec.pagina_ebook == 0
+        assert spec.observacao, "padrão fora do ebook precisa explicar de onde veio"
+    else:
+        assert spec.pagina_ebook > 0
     # Reversão e continuação são direcionais por definição; só isolados podem ser neutros.
     if spec.familia is not Familia.ISOLADO:
         assert spec.direcao is not Direcao.NEUTRA, f"{spec.id} não tem direção"

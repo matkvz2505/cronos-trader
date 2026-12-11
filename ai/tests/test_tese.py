@@ -192,3 +192,108 @@ def test_numero_formata_no_padrao_brasileiro():
     assert tese_mod._numero(130250.5, 2) == "130.250,50"
     assert tese_mod._numero(5142.0, 1) == "5.142,0"
     assert tese_mod._numero(175750.0, 0) == "175.750"
+
+
+# ---------------------------------------------------------------------------
+# Acompanhamento da operação viva — os quatro marcos
+# ---------------------------------------------------------------------------
+
+
+def _estado(**troca):
+    from trader_ai.acompanhamento import EstadoOperacao
+
+    base = dict(
+        sinal_id="1",
+        ativo="WDO",
+        padrao="Engolfo de Baixa",
+        direcao="BAIXA",
+        status="ACIONADO",
+        entrada=5138.0,
+        stop=5140.0,
+        alvo=5132.0,
+        risco_pontos=2.0,
+        preco_atual=5138.0,
+        volume_atual=500.0,
+        volume_medio=250.0,
+        candles_desde_emissao=3,
+    )
+    base.update(troca)
+    return EstadoOperacao(**base)
+
+
+def test_progresso_e_medido_em_R_e_respeita_a_direcao():
+    """R é a unidade da expectância do motor — 'andou 0,6R' compara com '+0,18R medido'."""
+    venda = _estado(preco_atual=5135.0)  # caiu 3 pontos num risco de 2
+    assert venda.progresso_ate_alvo == pytest.approx(1.5)
+
+    compra = _estado(direcao="ALTA", entrada=5138.0, stop=5136.0, alvo=5144.0, preco_atual=5141.0)
+    assert compra.progresso_ate_alvo == pytest.approx(1.5)
+
+
+def test_marco_do_meio_caminho_dispara_uma_vez_so():
+    """Sem isso ele dispararia a cada candle enquanto o preço oscila em torno da metade —
+    que é exatamente quando ele mais oscila."""
+    from trader_ai.acompanhamento import Marco, marco_de
+
+    e = _estado(preco_atual=5134.0)  # 2R de 3R até o alvo
+    assert marco_de(e, "ACIONADO", set()) is Marco.MEIO_CAMINHO
+    assert marco_de(e, "ACIONADO", {"meio_caminho"}) is None
+
+
+def test_volta_a_entrada_tambem_e_meio_caminho():
+    """Buscar o alvo e voltar ao zero são o mesmo evento: virou evidência."""
+    from trader_ai.acompanhamento import Marco, marco_de
+
+    assert marco_de(_estado(preco_atual=5138.0), "ACIONADO", set()) is Marco.MEIO_CAMINHO
+
+
+def test_desfecho_ganha_de_todos_os_outros():
+    from trader_ai.acompanhamento import Marco, marco_de
+
+    assert marco_de(_estado(status="STOP"), "ACIONADO", set()) is Marco.DESFECHO
+    assert marco_de(_estado(status="ALVO"), "ACIONADO", {"nasceu"}) is Marco.DESFECHO
+    assert marco_de(_estado(status="ALVO"), "ACIONADO", {"desfecho"}) is None
+
+
+def test_volume_relativo_nao_promete_lado():
+    """O dado é contagem de negócios. Se um dia virar agressão, o teste tem que mudar junto."""
+    assert _estado(volume_atual=500.0, volume_medio=250.0).volume_relativo == 2.0
+    assert _estado(volume_medio=0.0).volume_relativo == 1.0
+
+
+def test_desfecho_usa_o_preco_de_saida_e_nao_o_de_agora():
+    """10/08: a Estrela Cadente fechou no alvo valendo +4,25R e o comentário anunciou
+    +3,00R — o progresso até o último candle do dia. Plausível, e errado."""
+    fechada = _estado(
+        status="ALVO", entrada=5141.0, stop=5143.0, alvo=5132.5, risco_pontos=2.0,
+        preco_saida=5132.5, preco_atual=5135.0,
+    )
+    assert fechada.progresso_ate_alvo == pytest.approx(4.25)
+
+    viva = _estado(entrada=5141.0, stop=5143.0, alvo=5132.5, risco_pontos=2.0, preco_atual=5135.0)
+    assert viva.progresso_ate_alvo == pytest.approx(3.0)
+
+
+def test_sinal_que_expirou_nao_tem_progresso_nem_narrativa_de_operacao():
+    """A Nuvem Negra de 10/08 saiu com −2,00R sem ninguém ter entrado nela."""
+    from trader_ai.acompanhamento import Marco, prompt_do_marco
+
+    expirado = _estado(status="EXPIRADO", acionou=False, preco_atual=5135.0)
+    assert expirado.progresso_ate_alvo == 0.0
+
+    texto = prompt_do_marco(Marco.DESFECHO, expirado, None)
+    assert "EXPIROU" in texto and "NÃO houve operação" in texto
+    assert "progresso" not in texto.split("Não existe")[0]
+
+
+def test_desfecho_narra_o_liquido_e_nomeia_o_bruto():
+    """Um stop não custa 1R: custa 1R mais o atrito. No WDO com stop curto, 1,23R."""
+    from trader_ai.acompanhamento import Marco, prompt_do_marco
+
+    e = _estado(
+        status="STOP", entrada=5123.5, stop=5129.0, alvo=5114.5, risco_pontos=5.5,
+        preco_saida=5129.0, resultado_r_liquido=-1.2255,
+    )
+    texto = prompt_do_marco(Marco.DESFECHO, e, None)
+    assert "-1.23R LÍQUIDO" in texto
+    assert "-1.00R" in texto and "atrito" in texto

@@ -113,7 +113,7 @@ function AbaPadroes() {
           <button
             key={id}
             onClick={() => setFamilia(id!)}
-            className={`rounded-lg px-3 py-1.5 text-sm transition-colors ${
+            className={`flex min-h-11 items-center rounded-lg px-3 text-sm transition-colors lg:min-h-0 lg:py-1.5 ${
               familia === id ? 'bg-superficie-topo text-texto' : 'text-texto-suave hover:text-texto'
             }`}
           >
@@ -158,11 +158,12 @@ function AbaPadroes() {
                   <span className="text-texto-fraco">
                     medido{' '}
                     <span
-                      className={`numerico ${medido.expectanciaR >= 0 ? 'text-alta' : 'text-baixa'}`}
+                      className={`numerico ${medido.expectanciaLiquidaR >= 0 ? 'text-alta' : 'text-baixa'}`}
+                      title={`bruto ${emR(medido.expectanciaBrutaR)} menos ${emR(medido.custoR)} de atrito`}
                     >
-                      {emR(medido.expectanciaR)}
+                      {emR(medido.expectanciaLiquidaR)}
                     </span>{' '}
-                    <span className="text-texto-fraco">n={medido.ocorrencias}</span>
+                    <span className="text-texto-fraco">líq · n={medido.ocorrencias}</span>
                     {!medido.suficiente && <span className="ml-1 text-aviso">·  n baixo</span>}
                   </span>
                 ) : (
@@ -206,7 +207,7 @@ function AbaEstudos() {
       <section>
         <h2 className="titulo-secao">
           Fibonacci
-          <span className="ml-2 text-xs font-normal text-texto-fraco">
+          <span className="text-xs font-normal text-texto-fraco">
             quanto cada nível se destaca da vizinhança
           </span>
         </h2>
@@ -243,7 +244,7 @@ function AbaEstudos() {
         <section>
           <h2 className="titulo-secao">
             Janelas do pregão
-            <span className="ml-2 text-xs font-normal text-texto-fraco">medido em WIN</span>
+            <span className="text-xs font-normal text-texto-fraco">medido em WIN</span>
           </h2>
           <div className="cartao p-0">
             <ul className="divide-y divide-borda">

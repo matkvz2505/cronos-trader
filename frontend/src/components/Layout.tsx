@@ -5,22 +5,58 @@ import { reais } from '../lib/formato';
 import { useSinaisAoVivo } from '../lib/useSinaisAoVivo';
 
 /**
- * A ordem segue o fluxo de trabalho: onde olhar agora, a sala de cada ativo, o gráfico
- * para conferir, o histórico para revisar, e por último a auditoria do motor.
+ * Navegação por **trabalho**, não por tela.
  *
- * Cada mini tem sala própria porque são mercados diferentes — um ponto de WDO vale
- * cinquenta vezes um de WIN, e misturar os dois numa tela só é o caminho mais curto para
- * operar o tamanho errado.
+ * A versão anterior tinha oito itens num nível só — Mesa · Alertas · Sala WIN · Sala WDO ·
+ * Gráfico · Diário · Histórico · Conhecimento — e três defeitos que se somavam:
+ *
+ * 1. **Mesa, Alertas e Sala respondiam a mesma pergunta** ("o que está acontecendo agora")
+ *    em três enquadramentos diferentes. O operador tinha que escolher qual dos três abrir
+ *    sem nada na tela explicando a diferença.
+ * 2. **`Sala WIN` e `Sala WDO` gastavam dois dos oito slots num parâmetro.** O ativo é um
+ *    seletor, não um destino.
+ * 3. **O Gráfico vivia separado da Sala**, o que tornava impossível ver o preço ao lado do
+ *    raciocínio — justamente o que este produto existe para fazer.
+ *
+ * Agora são dois destinos e um grupo de conta. `Operar` é o produto; `Estudar` é o que
+ * sustenta a confiança nele. Um item de menu só se ganha quando o operador vai até ele com
+ * uma pergunta diferente na cabeça.
  */
-const NAVEGACAO = [
-  { para: '/', rotulo: 'Mesa', fim: true },
-  { para: '/alertas', rotulo: 'Alertas' },
-  { para: '/sala/win', rotulo: 'Sala WIN' },
-  { para: '/sala/wdo', rotulo: 'Sala WDO' },
-  { para: '/grafico', rotulo: 'Gráfico' },
-  { para: '/diario', rotulo: 'Diário' },
-  { para: '/historico', rotulo: 'Histórico' },
-  { para: '/conhecimento', rotulo: 'Conhecimento' },
+interface ItemNav {
+  para: string;
+  rotulo: string;
+  descricao: string;
+  /** `end` do NavLink: só a rota exata marca como ativa. Necessário na raiz. */
+  fim?: boolean;
+}
+
+const GRUPOS: { titulo: string; itens: ItemNav[] }[] = [
+  {
+    titulo: 'Operar',
+    itens: [
+      {
+        para: '/',
+        rotulo: 'Operação',
+        fim: true,
+        descricao: 'gráfico ao vivo e os alertas de entrada',
+      },
+      {
+        para: '/mercado',
+        rotulo: 'Mercado',
+        descricao: 'WIN e WDO agora, a forma do dia e o fechamento do pregão',
+      },
+    ],
+  },
+  {
+    titulo: 'Estudar',
+    itens: [
+      {
+        para: '/motor',
+        rotulo: 'Motor',
+        descricao: 'o que ele detecta, o que foi medido, e o backtest',
+      },
+    ],
+  },
 ];
 
 export function Layout() {
@@ -35,38 +71,28 @@ export function Layout() {
 
   return (
     <div className="min-h-screen">
+      {/*
+        No mobile o cabeçalho quebra em duas linhas — e isso não é preferência, é correção
+        de defeito medido: a 390px a linha única transbordava 123px, produzindo rolagem
+        horizontal em TODAS as rotas. Marca e conta ficam na primeira linha; a navegação
+        desce para a segunda, com rolagem própria caso cresça. A partir de `lg` volta a ser
+        uma barra só.
+
+        Os alvos de toque têm `min-h-11` (44px) abaixo de `lg`: os links tinham 32px de
+        altura, abaixo do piso de 44x44 que a fase 04 do pipeline define para toque.
+      */}
       <header className="sticky top-0 z-20 border-b border-borda bg-fundo/95 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-[1600px] items-center gap-6 px-4">
-          <div className="flex items-center gap-2">
-            <span className="text-lg">📈</span>
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-x-6 gap-y-1 px-4 py-2 lg:h-14 lg:flex-nowrap lg:gap-8 lg:py-0">
+          <NavLink to="/" className="flex min-h-11 items-center gap-2 lg:min-h-0">
+            <span className="text-lg" aria-hidden="true">
+              📈
+            </span>
             <span className="font-semibold tracking-tight">
               Cronos <span className="text-marca">Trader</span>
             </span>
-            <span className="ml-1 rounded bg-superficie-alta px-1.5 py-0.5 text-[10px] font-medium text-texto-fraco">
-              WIN · WDO
-            </span>
-          </div>
+          </NavLink>
 
-          <nav className="flex items-center gap-1">
-            {NAVEGACAO.map((item) => (
-              <NavLink
-                key={item.para}
-                to={item.para}
-                end={item.fim}
-                className={({ isActive }) =>
-                  `rounded-lg px-3 py-1.5 text-sm transition-colors ${
-                    isActive
-                      ? 'bg-superficie-alta text-texto'
-                      : 'text-texto-suave hover:bg-superficie hover:text-texto'
-                  }`
-                }
-              >
-                {item.rotulo}
-              </NavLink>
-            ))}
-          </nav>
-
-          <div className="ml-auto flex items-center gap-4">
+          <div className="ml-auto flex items-center gap-3 lg:order-3 lg:gap-4">
             <IndicadorConexao estado={estado} />
             <div className="hidden text-right sm:block">
               <p className="text-xs text-texto-suave">{usuario?.nome}</p>
@@ -74,11 +100,36 @@ export function Layout() {
             </div>
             <button
               onClick={aoSair}
-              className="rounded-lg border border-borda px-3 py-1.5 text-sm text-texto-suave transition-colors hover:border-borda-forte hover:text-texto"
+              className="flex min-h-11 items-center rounded-lg border border-borda px-3 text-sm text-texto-suave transition-colors hover:border-borda-forte hover:text-texto lg:min-h-0 lg:py-1.5"
             >
               Sair
             </button>
           </div>
+
+          <nav className="order-last -mx-1 flex w-full items-center gap-4 overflow-x-auto px-1 lg:order-2 lg:mx-0 lg:w-auto lg:gap-6 lg:overflow-visible lg:px-0">
+            {GRUPOS.map((grupo) => (
+              <div key={grupo.titulo} className="flex shrink-0 items-center gap-1">
+                <span className="rotulo mr-1 hidden lg:inline">{grupo.titulo}</span>
+                {grupo.itens.map((item) => (
+                  <NavLink
+                    key={item.para}
+                    to={item.para}
+                    end={item.fim}
+                    title={item.descricao}
+                    className={({ isActive }) =>
+                      `flex min-h-11 items-center whitespace-nowrap rounded-lg px-3 text-sm transition-colors lg:min-h-0 lg:py-1.5 ${
+                        isActive
+                          ? 'bg-superficie-alta text-texto'
+                          : 'text-texto-suave hover:bg-superficie hover:text-texto'
+                      }`
+                    }
+                  >
+                    {item.rotulo}
+                  </NavLink>
+                ))}
+              </div>
+            ))}
+          </nav>
         </div>
       </header>
 

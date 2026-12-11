@@ -263,7 +263,13 @@ class Contexto:
 
     tendencia: Tendencia
     forca_tendencia: float
-    """0..1 — derivada do ADX. Abaixo do limiar de lateralidade, vira LATERAL."""
+    """0..1 — derivada do ADX. Abaixo do limiar de lateralidade, vira LATERAL.
+
+    **Não é o ADX**, e confundir os dois já produziu uma contradição na tela. O valor é o
+    excedente do ADX sobre o limiar de lateralidade, normalizado por 20 e depois
+    descontado por `concordancia`. Para mostrar um número ao lado do limiar 20, use
+    `adx` — este aqui está noutra escala.
+    """
 
     atr: float
     """ATR(14) no candle. Unidade do ativo; é o denominador de toda normalização."""
@@ -279,6 +285,53 @@ class Contexto:
 
     indice: int
     """Posição do candle na série — útil para rastrear a detecção de volta."""
+
+    adx: float = 0.0
+    """ADX(14) bruto, na MESMA escala de `limiares.adx_lateral_max`.
+
+    Existe porque `forca_tendencia` sozinha não era apresentável. O painel escrevia
+    `ADX: 10% de força — abaixo de 20 o contexto vira LATERAL` e, na linha de cima,
+    rotulava o timeframe como tendência de alta. Quem lê compara 10 com 20 e conclui que
+    o motor se contradiz — foi exatamente a primeira incoerência que a camada de IA
+    apontou, em 10/08/2026. O motor não se contradizia: 10% de força correspondia a um
+    ADX de ~22, acima do limiar. O defeito era de apresentação, e a causa era misturar
+    duas escalas sob um rótulo só.
+
+    Zero é o valor de aquecimento (histórico curto, ATR indisponível) — não "ADX medido
+    em zero". Nesse caso a tendência já sai LATERAL de qualquer forma.
+    """
+
+    ema_rapida: float | None = None
+    """EMA(9) no candle — a média de condução.
+
+    Chega pelo `Contexto` porque a assinatura do detector recebe só a janela de candles, e
+    um padrão de **pullback** é geometria em relação a uma média: sem ela não há como
+    dizer que o preço recuou *até algum lugar*. A alternativa era passar a série inteira a
+    todo detector, o que abriria caminho para um detector ler candle futuro — exatamente o
+    que a assinatura estreita impede hoje.
+
+    `atr` já chega por aqui pelo mesmo motivo.
+    """
+
+    media_vies: float | None = None
+    """SMA(21) no candle — a média de viés, e o piso do que ainda é pullback.
+
+    Recuo que perfura a 21 com folga deixou de ser respiro dentro da tendência e passou a
+    ser possível virada. É o limite que separa "comprar a correção" de "comprar a queda".
+    """
+
+    concordancia: float = 1.0
+    """Quanto da força sobreviveu ao acordo entre médias e estrutura de Dow.
+
+    `1.0` = EMA e Dow apontam a mesma direção. `0.6` = só uma das duas aponta direção e a
+    outra está lateral — a tendência é aceita, valendo menos. `0.0` = as duas discordam,
+    e aí não há tendência a declarar.
+
+    É guardado para que a tela possa **mostrar a conta** da força em vez de exibir um
+    número que não fecha com o ADX ao lado. Sem este campo, `(ADX − 20) ÷ 20` daria
+    0,17 numa leitura cujo `forca_tendencia` é 0,10, e a próxima auditoria de coerência
+    reclamaria da correção.
+    """
 
 
 @dataclass(frozen=True, slots=True)

@@ -18,6 +18,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 
 import { env } from '../config/env.js';
 import * as sinais from '../modules/sinais/sinais.service.js';
+import { ia } from '../shared/ia.js';
 import { logger } from '../shared/logger.js';
 import { numero, prisma } from '../shared/prisma.js';
 import { verificarAccessToken } from '../shared/tokens.js';
@@ -185,6 +186,16 @@ export function montarWebSocket(servidor: Server): () => void {
       // dispara na tela é outra ordem de grandeza: o tick move um número, isto refaz o
       // dossiê inteiro.
       const viraram = ticks.filter((t) => t.ts !== null && ultimoCandle.get(t.ativo) !== t.ts);
+
+      // Quais destes são a PRIMEIRA vez que vemos o ativo. Importa porque `ultimoCandle`
+      // nasce vazio: no primeiro ciclo depois de todo restart, os dois ativos parecem ter
+      // virado candle. Para a tela isso é inofensivo — ela redesenha. Para o
+      // acompanhamento da IA não é: dispara chamadas ao modelo por um evento que não
+      // aconteceu, e o restart é justamente o momento em que se mexe no código e se
+      // reinicia várias vezes seguidas.
+      //
+      // `detectarTransicoes` já resolve o mesmo problema com a flag `iniciado`.
+      const primeiraVez = new Set(viraram.filter((t) => !ultimoCandle.has(t.ativo)).map((t) => t.ativo));
       for (const t of viraram) {
         ultimoCandle.set(t.ativo, t.ts as string);
       }
@@ -193,6 +204,22 @@ export function montarWebSocket(servidor: Server): () => void {
           tipo: 'mercado.candle',
           dados: viraram.map((t) => ({ ativo: t.ativo, ts: t.ts })),
         });
+
+        // A IA acompanha as operações vivas na virada do candle. Não usa `await` no
+        // caminho do ciclo: a chamada ao gateway leva segundos e o ciclo de WebSocket
+        // roda a cada poucos — segurar aqui atrasaria preço e alertas para todo mundo por
+        // causa de um comentário. Falha some no `catch`, como o resto da camada de IA.
+        for (const t of viraram) {
+          if (primeiraVez.has(t.ativo)) continue;
+          ia.acompanhar(t.ativo)
+            .then((r) => {
+              if (r.comentados > 0) {
+                transmitir(wss, { tipo: 'acompanhamento', dados: r.itens });
+              }
+              for (const e of r.erros) logger.warn({ ativo: t.ativo, erro: e }, 'acompanhamento falhou');
+            })
+            .catch((erro) => logger.warn({ err: erro }, 'motor não respondeu ao acompanhar'));
+        }
       }
     } catch (erro) {
       logger.warn({ err: erro }, 'falha no ciclo de alertas');

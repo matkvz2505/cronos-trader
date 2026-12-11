@@ -184,6 +184,14 @@ def montar(
     if risco <= 0:
         return None
 
+    # O atrito já é conhecido AQUI, antes de emitir: `risco` em pontos determina quanto o
+    # custo vai comer em R, e os contratos se cancelam nessa conta. Um stop curto demais
+    # nasce condenado — não por azar de execução, mas por aritmética que já está na mesa.
+    if lim.custo_maximo_em_r is not None:
+        custo_em_r = inst.custo_total(1) / (inst.valor_ponto * risco)
+        if custo_em_r > lim.custo_maximo_em_r:
+            return None
+
     alvo_bruto, origem = _alvo(serie, i, avaliacao, entrada, risco, direcao, lim)
     alvo = inst.arredondar(alvo_bruto)
     retorno = (alvo - entrada) if direcao is Direcao.ALTA else (entrada - alvo)

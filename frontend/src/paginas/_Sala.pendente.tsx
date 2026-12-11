@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 
 import { CartaoSinal } from '../components/CartaoSinal';
+import { AcompanhamentoIA } from '../components/AcompanhamentoIA';
+import { ReguaDoDia } from '../components/ReguaDoDia';
+import { PainelVigilancia } from '../components/Vigilancia';
+import { EmCurso } from '../components/EmCurso';
+import { GraficoAoVivo } from '../components/GraficoAoVivo';
 import { LeituraDaIA } from '../components/LeituraDaIA';
+import { PregaoDeHoje } from '../components/PregaoDeHoje';
 import { Alerta, Carregando } from '../components/ui';
 import { api } from '../lib/api';
 import { dataHora, preco } from '../lib/formato';
@@ -15,8 +21,7 @@ import type {
   Raciocinio,
   Sinal,
   TickMercado,
-  Vigilancia,
-} from '../lib/tipos';
+  } from '../lib/tipos';
 
 const NOME: Record<Ativo, string> = { WIN: 'Mini-índice', WDO: 'Mini-dólar' };
 
@@ -28,6 +33,18 @@ const NOME: Record<Ativo, string> = { WIN: 'Mini-índice', WDO: 'Mini-dólar' };
  * cair sem reconectar.
  */
 const INTERVALO_MS = 60_000;
+
+/**
+ * Hora de um instante que veio direto do motor em Python.
+ *
+ * Diferente dos instantes que passam pelo Prisma, este chega **sem** `Z`
+ * (`2026-08-10T14:00:00`), então o navegador já o lê como relógio local — que é
+ * justamente o relógio do pregão. Forçar `timeZone: 'UTC'` aqui, como faz `formato.ts`
+ * para o caminho do Prisma, adiantaria o horário em 3 horas.
+ */
+function horaDoCandle(iso: string): string {
+  return new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
 
 /**
  * Sala de Operações — uma por ativo.
@@ -43,8 +60,12 @@ const INTERVALO_MS = 60_000;
  * é a informação que o operador precisa ver para confiar quando o motor finalmente aprova.
  */
 export function Sala() {
-  const { ativo: param } = useParams<{ ativo: string }>();
-  const ativo = (param?.toUpperCase() === 'WDO' ? 'WDO' : 'WIN') as Ativo;
+  // O ativo é query, não rota. Ele sempre foi um parâmetro da mesma tela — ter
+  // `/sala/win` e `/sala/wdo` como destinos separados gastava dois itens de menu e
+  // obrigava a recarregar a página inteira para trocar de mercado.
+  const [busca, setBusca] = useSearchParams();
+  const ativo = (busca.get('ativo')?.toUpperCase() === 'WIN' ? 'WIN' : 'WDO') as Ativo;
+  const trocarAtivo = (novo: Ativo) => setBusca({ ativo: novo }, { replace: true });
 
   const [raciocinio, setRaciocinio] = useState<Raciocinio | null>(null);
   const [erro, setErro] = useState<string | null>(null);
@@ -109,6 +130,8 @@ export function Sala() {
 
   return (
     <div className="space-y-5">
+      <SeletorAtivo ativo={ativo} ticks={ticks} aoTrocar={trocarAtivo} />
+
       <Cabecalho
         ativo={ativo}
         raciocinio={raciocinio}
@@ -136,11 +159,20 @@ export function Sala() {
         <>
           <Veredito raciocinio={raciocinio} sinais={sinaisDoAtivo} />
 
+          <GraficoAoVivo ativo={ativo} sinais={sinaisDoAtivo} tick={tick} />
+
+          <EmCurso sinais={sinaisDoAtivo} ticks={ticks} />
+
+          <ReguaDoDia ativo={ativo} />
+
+          <PainelVigilancia ativo={ativo} />
+
+          <AcompanhamentoIA ativo={ativo} />
+
           <LeituraDaIA ativo={ativo} />
 
           <div className="grid gap-5 xl:grid-cols-[1.35fr_1fr]">
             <div className="space-y-5">
-              <PainelVigilancia vigiando={raciocinio.vigiando} />
               <PainelContas timeframes={raciocinio.timeframes} />
             </div>
             <div className="space-y-5">
@@ -148,6 +180,14 @@ export function Sala() {
               <PainelEstrutura raciocinio={raciocinio} />
             </div>
           </div>
+
+          {/*
+            O extrato do dia fecha a tela. Estava numa aba separada (`Alertas`), e ali
+            respondia tarde: quem senta às 15h precisa saber o que o motor emitiu de manhã
+            ANTES de olhar o que ele está pensando agora, senão lê a tela achando que o dia
+            não teve entrada.
+          */}
+          <PregaoDeHoje />
         </>
       )}
     </div>
@@ -335,49 +375,71 @@ function Veredito({ raciocinio, sinais }: { raciocinio: Raciocinio; sinais: Sina
   );
 }
 
-function PainelVigilancia({ vigiando }: { vigiando: Vigilancia[] }) {
-  return (
-    <section>
-      <h2 className="titulo-secao">
-        Sob vigilância
-        <span className="ml-2 text-xs font-normal text-texto-fraco">
-          padrões na tela e por que ainda não são entrada
-        </span>
-      </h2>
 
-      {vigiando.length === 0 ? (
-        <div className="cartao px-5 py-8 text-center">
-          <p className="text-sm text-texto-suave">Nenhum padrão formado neste candle.</p>
-          <p className="mt-1 text-xs text-texto-fraco">
-            O motor reavalia a cada candle de 5 minutos.
-          </p>
-        </div>
-      ) : (
-        <ul className="space-y-2">
-          {vigiando.map((v) => (
-            <li key={`${v.padrao}-${v.motivo}`} className="cartao px-4 py-3">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span
-                  className={`text-sm font-bold ${
-                    v.direcao === 'alta' ? 'text-alta' : v.direcao === 'baixa' ? 'text-baixa' : 'text-texto-fraco'
-                  }`}
-                >
-                  {v.direcao === 'alta' ? '▲' : v.direcao === 'baixa' ? '▼' : '•'}
+/**
+ * Seletor de ativo — o que a tela `Mesa` fazia, reduzido ao que ela decidia.
+ *
+ * A Mesa existia para responder "para onde eu olho agora?" e ocupava uma tela inteira
+ * para isso. Mas essa não é uma pergunta que merece destino próprio: é a escolha que se
+ * faz ao chegar, em dois segundos, olhando preço e variação dos dois. Aqui ela vira o
+ * cabeçalho da tela que a resposta abre — e trocar de mercado deixa de recarregar página.
+ *
+ * Os dois aparecem sempre, mesmo o não selecionado, porque a informação que importa é a
+ * comparação: um parado e outro andando é exatamente o que decide onde olhar.
+ */
+function SeletorAtivo({
+  ativo,
+  ticks,
+  aoTrocar,
+}: {
+  ativo: Ativo;
+  ticks: Partial<Record<Ativo, TickMercado>>;
+  aoTrocar: (a: Ativo) => void;
+}) {
+  return (
+    <div className="flex gap-2">
+      {(['WDO', 'WIN'] as Ativo[]).map((codigo) => {
+        const t = ticks[codigo];
+        const selecionado = codigo === ativo;
+        const variacao = t?.variacaoDia ?? null;
+        return (
+          <button
+            key={codigo}
+            onClick={() => aoTrocar(codigo)}
+            className={`cartao flex-1 px-4 py-3 text-left transition-colors ${
+              selecionado ? 'cartao-destaque' : 'opacity-70 hover:opacity-100'
+            }`}
+          >
+            <div className="flex items-baseline gap-2">
+              <span className="text-sm font-semibold">{codigo}</span>
+              <span className="text-xs text-texto-fraco">{NOME[codigo]}</span>
+              {selecionado && (
+                <span className="ml-auto text-[10px] tracking-wide text-marca uppercase">
+                  na tela
                 </span>
-                <span className="font-medium">{v.padrao}</span>
-                <span className="numerico text-xs text-texto-fraco">
-                  força {v.forca.toFixed(2)} · score {v.score.toFixed(2)}
-                </span>
-                <span className="ml-auto rounded-md bg-superficie-topo px-2 py-0.5 text-[11px] font-medium text-texto-suave">
-                  {v.motivo}
-                </span>
-              </div>
-              <p className="mt-1.5 text-[13px] leading-relaxed text-texto-fraco">{v.faltou}</p>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
+              )}
+            </div>
+            <p className="numerico mt-0.5 text-lg font-semibold">
+              {t?.preco == null ? (
+                <span className="text-base text-texto-fraco">sem dado</span>
+              ) : (
+                <>
+                  {preco(t.preco, codigo)}
+                  {variacao !== null && (
+                    <span
+                      className={`ml-2 text-sm ${variacao >= 0 ? 'text-alta' : 'text-baixa'}`}
+                    >
+                      {variacao >= 0 ? '+' : ''}
+                      {variacao.toFixed(2)}%
+                    </span>
+                  )}
+                </>
+              )}
+            </p>
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -430,6 +492,14 @@ function PainelContas({ timeframes }: { timeframes: LeituraTimeframe[] }) {
           <p className="numerico mt-0.5 text-xs text-texto-fraco">
             ATR {atual.atr.toLocaleString('pt-BR')} · força da tendência{' '}
             {(atual.forcaTendencia * 100).toFixed(0)}%
+            {atual.momento && (
+              <>
+                {' · '}
+                <span title="Nos timeframes maiores o motor lê o último candle FECHADO — candle em formação contém futuro.">
+                  candle de {horaDoCandle(atual.momento)}
+                </span>
+              </>
+            )}
           </p>
         </div>
 

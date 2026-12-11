@@ -44,6 +44,15 @@ sinaisRoutes.get(
   }),
 );
 
+// Antes de `/:id`, senão o Express casa "acompanhamentos" como um id de sinal.
+sinaisRoutes.get(
+  '/acompanhamentos',
+  assincrono(async (req, res) => {
+    const ativo = typeof req.query.ativo === 'string' ? req.query.ativo : undefined;
+    res.json(await servico.acompanhamentos(ativo));
+  }),
+);
+
 sinaisRoutes.get(
   '/:id',
   assincrono(async (req, res) => {

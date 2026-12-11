@@ -45,6 +45,44 @@ class ContextoExterno:
     fonte: str
 
 
+def _fator_fluxo(leitura, deteccao, lim: Limiares):
+    """Absorção e exaustão como multiplicador do score.
+
+    Só a **absorção** e a **exaustão** entram, não o delta cru. Delta positivo num candle
+    que subiu é tautologia: ele descreve o candle que o detector já viu. Absorção é o
+    contrário — é agressão forte que o preço NÃO acompanhou, informação que a geometria
+    do candle não carrega.
+
+    A direção da absorção é de quem **absorveu**, não de quem agrediu. Absorção compradora
+    favorece padrão de alta.
+
+    Entra como fator, nunca como veto: fluxo intraday é ruidoso, e vetar por ele
+    transformaria uma leitura em camisa de força — mesma razão da correlação.
+    """
+    if leitura is None or not lim.usar_fluxo:
+        return None
+    from .fluxo import FonteAgressao
+
+    if leitura.fonte is FonteAgressao.INDISPONIVEL:
+        return None
+
+    if leitura.absorcao:
+        alta = leitura.absorcao == "compradora"
+        a_favor = (deteccao.direcao is Direcao.ALTA) == alta
+        mult = (
+            1.0 + lim.bonus_fluxo_a_favor if a_favor else 1.0 - lim.penalidade_fluxo_contra
+        )
+        return Fator("fluxo", mult, f"absorção {leitura.absorcao} · {leitura.veredito}")
+
+    if leitura.exaustao:
+        # Exaustão favorece reversão: o movimento foi ao extremo e não sustentou.
+        return Fator(
+            "fluxo", 1.0 + lim.bonus_fluxo_a_favor * 0.5, "exaustão no extremo do movimento"
+        )
+
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class Fator:
     nome: str
@@ -300,6 +338,7 @@ def avaliar(
     lim: Limiares = PADRAO,
     externo: ContextoExterno | None = None,
     zonas: list[sr.Zona] | None = None,
+    fluxo=None,
 ) -> Avaliacao:
     """Pontua uma detecção no seu contexto. Não decide trade — só pontua.
 
@@ -327,6 +366,7 @@ def avaliar(
             _fator_correlacao(deteccao, externo, lim),
             _fator_volatilidade(ctx, lim),
             Fator("horario", ctx.peso_horario, ctx.janela_pregao),
+            _fator_fluxo(fluxo, deteccao, lim),
         )
         if f is not None
     ]

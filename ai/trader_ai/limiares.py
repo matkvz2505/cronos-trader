@@ -96,6 +96,36 @@ class Limiares:
     """Histórico mínimo antes de afirmar qualquer tendência."""
 
     # ------------------------------------------------------------------
+    # Pullback à média — a entrada A FAVOR da tendência
+    # ------------------------------------------------------------------
+
+    pullback_toque_atr: float = 0.35
+    """Quão perto da EMA(9) o recuo precisa chegar para contar como toque.
+
+    Existe porque o catálogo do ebook não sabe comprar uma alta. Medido: das operações do
+    backtest, 92% (WDO) e 98% (WIN) são CONTRA a tendência — 45 dos 60 padrões são de
+    reversão, e reversão numa alta é venda por definição. A família de continuação, que
+    seria a entrada a favor, tem 6 de 8 detectores que exigem gap e por isso disparam
+    **zero vezes em 120.000 candles**: dentro de um pregão contínuo a abertura de um
+    candle é o fechamento do anterior, e gap de range inteiro é aritmeticamente impossível.
+
+    Frouxo demais e qualquer respiro vira "pullback"; apertado demais e o padrão nunca
+    dispara, que é a situação de hoje com os padrões de gap."""
+
+    pullback_ruptura_atr: float = 0.50
+    """Até onde o recuo pode furar a SMA(21) e ainda ser recuo.
+
+    Abaixo disso deixou de ser respiro dentro da tendência e virou possível virada — e a
+    diferença entre comprar a correção e comprar a queda é exatamente esta linha."""
+
+    pullback_retomada_pct_min: float = 0.50
+    """Onde o candle de retomada precisa fechar dentro da própria amplitude.
+
+    Fração, não ATR: é geometria interna do candle, como `corpo_pct`. Um candle que sobe
+    e fecha no meio do range não é retomada, é indecisão — e comprar indecisão no fim de
+    um recuo é comprar o meio da faixa."""
+
+    # ------------------------------------------------------------------
     # Confluência — multiplicadores aplicados ao score bruto
     # ------------------------------------------------------------------
 
@@ -177,7 +207,64 @@ class Limiares:
     - **Mecanismo explicável**, e a explicação prevê o sinal do efeito.
 
     Ficam desligados até serem **remedidos** sobre a base corrigida. Voltar a ligá-los com
-    os números antigos seria reintroduzir o bug de fuso pela porta dos fundos."""
+    os números antigos seria reintroduzir o bug de fuso pela porta dos fundos.
+
+    A remedição existe e é `usar_peso_janela_medido`, abaixo. Esta flag continua aqui só
+    para reproduzir o comportamento histórico numa comparação."""
+
+    usar_peso_janela_medido: bool = False
+    """Aplica o peso de janela **medido no treino**, não o palpite.
+
+    A diferença com `usar_peso_horario` é toda a diferença: lá os pesos são constantes
+    escritas à mão em `JANELAS_B3`; aqui eles saem de `backtest.calibrar_janelas()`, que
+    lê a expectância por janela da janela de TREINO do walk-forward e a aplica na de
+    teste. É a mesma mecânica que já calibra a confiabilidade dos padrões.
+
+    Derivar peso da base inteira e depois medir na base inteira seria ajustar e testar no
+    mesmo dado — o erro que o walk-forward existe para impedir. Por isso a calibração
+    entra dentro do laço, e não antes dele.
+
+    **Desligada porque a medição a reprovou — por falta de amostra, não por a ideia ser
+    ruim.** Em 60.000 candles por ativo, três janelas de treino, o exercício inteiro
+    produziu **um único peso**: `manha = 1,22` no WIN, numa das três janelas, `nan` nas
+    outras duas. No WDO nenhuma janela calibrou, e por isso as linhas de peso medido saem
+    **idênticas bit a bit** à linha sem peso:
+
+        sem peso (produção)      WDO +0,088R / 247      WIN +0,019R / 300
+        peso medido no treino    WDO +0,088R / 247      WIN −0,007R / 316
+        peso medido, amostra 60  WDO +0,088R / 247      WIN +0,019R / 300
+
+    A terceira linha é o controle: com o corte em 60 nada calibra em lugar nenhum e os dois
+    ativos voltam exatamente ao ponto de partida. Toda a diferença vinha daquele 1,22
+    solitário — que sozinho levou o WIN de +0,019R para −0,007R.
+
+    A aritmética prevê o resultado e diz quando ele mudaria: ~82 operações por janela de
+    walk-forward divididas em cinco faixas de horário dão ~16 por faixa, contra um corte de
+    30. **A condição para retestar é medível**: ≥30 operações por faixa por janela de
+    treino, ou seja umas 5× a contagem de trades de hoje. Antes disso, medir de novo dá o
+    mesmo. Ver `docs/ESTUDOS.md` §0.3."""
+
+    peso_janela_k: float = 1.0
+    """Quanto de expectância vira peso: `peso = 1 + k × expectância_R`.
+
+    Uma janela que mede +0,20R sai com 1,20. Linear e com um parâmetro só de propósito —
+    qualquer forma mais rica seria mais um grau de liberdade para ajustar ao teste, e o
+    problema aqui nunca foi falta de flexibilidade."""
+
+    peso_janela_piso: float = 0.70
+    peso_janela_teto: float = 1.30
+    """Trava do multiplicador. Uma janela com 31 operações e −0,8R de expectância não é
+    evidência de que ela vale 0,2× — é amostra pequena com cauda pesada. O piso impede
+    que uma janela seja apagada por um azar medido."""
+
+    amostra_minima_janela: int = 30
+    """Operações mínimas numa janela do pregão para o peso dela ser medido.
+
+    Separado de `amostra_minima_confiabilidade` de propósito, mesmo começando no mesmo
+    valor: são duas perguntas diferentes (quantos trades sustentam a taxa de um padrão ×
+    quantos sustentam o peso de um horário) e, sobretudo, mexer numa não pode mexer na
+    outra. Um experimento que variasse as duas de uma vez não isolaria nada — que é o
+    erro que este arquivo inteiro existe para não repetir."""
 
     vetar_contra_vizinho: bool = False
     """Viés neutro POR DISCORDÂNCIA veta se o timeframe vizinho contraria a entrada.
@@ -234,6 +321,57 @@ class Limiares:
     folga_stop_atr: float = 0.25
     """Folga além do extremo do padrão, para não ser estopado por spread/ruído."""
 
+    custo_maximo_em_r: float | None = None
+    """Recusa o sinal cujo ATRITO, em R, passe disto. `None` desliga o filtro.
+
+    O custo por operação em R **não depende do número de contratos** — eles se cancelam
+    entre numerador e denominador — e vale `custo_por_contrato ÷ (valor_ponto ×
+    risco_pontos)`. Ou seja: é função só da distância do stop, e o stop é escolha do
+    motor. Isso torna o atrito uma variável filtrável, não uma taxa fixa a suportar.
+
+    Medido em docs/ESTUDOS.md §8: o WDO opera com stop mediano de 9 pontos, o que dá
+    0,133R de custo por operação contra uma expectância BRUTA de +0,088R no walk-forward.
+    O atrito é maior que a vantagem, e isso é sabido no instante da emissão.
+
+    Nasce `None` porque ainda não foi medido se filtrar ajuda: cortar stop curto também
+    corta operação, e menos amostra tem seu próprio custo."""
+
+    # ------------------------------------------------------------------
+    # Fluxo (agressão comprador × vendedor)
+    # ------------------------------------------------------------------
+
+    usar_fluxo: bool = False
+    """Liga o fluxo como fator de confluência. **Desligado até ser medido.**
+
+    Delta é a primeira coisa em anos que não é geometria de candle, e isso é motivo para
+    medir com MAIS cuidado, não menos. A regra é a mesma que reprovou o peso de janela
+    (duas vezes), o veto do vizinho, a confiabilidade neutra e o corte por atrito: só liga
+    se melhorar WDO **e** WIN no walk-forward.
+
+    Enquanto desligado, o fluxo continua sendo coletado, gravado e exibido na tela — ele
+    só não mexe no score. Ver e decidir são coisas diferentes."""
+
+    fluxo_delta_forte: float = 0.35
+    """Fração do volume do candle que caracteriza agressão desequilibrada.
+
+    Em `delta_relativo` (−1 a +1) e não em contratos: delta bruto de 800 não significa
+    nada sem saber se o candle negociou 900 ou 90.000, e um limiar absoluto quebraria
+    entre WIN e WDO como um limiar em pontos quebra."""
+
+    fluxo_absorcao_amplitude_atr: float = 0.30
+    """Amplitude máxima, em ATR, para o candle contar como 'preço parado'."""
+
+    fluxo_volume_alto: float = 1.5
+    """Volume contra a média recente para absorção e exaustão contarem.
+
+    Sem esta condição, um candle morto de baixa liquidez passaria por absorção — o oposto
+    do que ela significa."""
+
+    bonus_fluxo_a_favor: float = 0.20
+    penalidade_fluxo_contra: float = 0.25
+    """Absorção contra a direção do padrão pesa mais que a favor, como no regime de médias:
+    entrar contra quem está absorvendo erra mais do que entrar junto acerta."""
+
     rr_minimo: float = 1.5
     """Abaixo disso o sinal é descartado por melhor que seja o padrão. Um padrão ótimo
     com alvo ruim continua sendo um trade ruim."""
@@ -250,6 +388,25 @@ class Limiares:
     # ------------------------------------------------------------------
     # Backtest
     # ------------------------------------------------------------------
+
+    padroes_desligados: tuple[str, ...] = (
+        "pullback_media_alta",
+        "pullback_media_baixa",
+    )
+    """Padrões que o catálogo registra mas o motor não roda.
+
+    Existe para o `experimento.py` conseguir isolar um padrão como isola uma flag — sem
+    isso, um detector novo entra em TODAS as linhas da matriz e não há contra o que
+    comparar.
+
+    **O pullback à média nasce aqui, desligado.** Ele resolve um buraco medido (o motor
+    não sabia comprar uma alta: 92% das operações contra a tendência, família de
+    continuação com 6 de 8 detectores mortos por gap) e dispara bastante — 1.490 compras
+    no WDO onde antes havia 142. Nada disso é evidência de que ele GANHA dinheiro, e a
+    regra é a mesma que reprovou o veto do vizinho e o peso de janela: só liga depois de
+    aparecer nos dois ativos no walk-forward.
+
+    Tupla e não conjunto porque `Limiares` é frozen e precisa ser hashável."""
 
     amostra_minima_confiabilidade: int = 30
     """Abaixo de 30 ocorrências, mantém o prior do ebook e marca 'insuficiente'.

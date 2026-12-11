@@ -389,6 +389,156 @@ def estudos() -> dict:
     }
 
 
+class PedidoRegua(BaseModel):
+    ativo: Literal["WIN", "WDO"]
+
+
+@app.post("/regua")
+def rota_regua(pedido: PedidoRegua) -> dict:
+    """Os preços que o pregão inteiro observa: máx/mín de ontem, VWAP, POC, redondos.
+
+    Não são indicadores — são pontos de Schelling. Funcionam porque muita gente os enxerga
+    ao mesmo tempo e coloca ordem neles, e um sinal que nasce a 2 pontos da máxima de
+    ontem tem um obstáculo que a geometria do candle não vê.
+    """
+    from . import niveis as niv
+    from .indicadores import vwap as calc_vwap
+
+    if not persistencia.disponivel():
+        raise HTTPException(503, "DATABASE_URL não configurada no serviço de IA")
+
+    serie = persistencia.ler_candles(pedido.ativo, Timeframe.M5, limite=1200)
+    if not len(serie):
+        raise HTTPException(422, f"sem candles de {pedido.ativo}")
+
+    arr = calc_vwap(serie)
+    ultimo_vwap = float(arr[-1]) if len(arr) and arr[-1] == arr[-1] else None
+    return niv.para_dict(niv.montar(serie, ultimo_vwap))
+
+
+class PedidoVigilancia(BaseModel):
+    ativo: Literal["WIN", "WDO"]
+    capital: float = Field(default=20_000.0, gt=0)
+
+
+@app.post("/vigilancia")
+def rota_vigilancia(pedido: PedidoVigilancia) -> dict:
+    """O funil visível: todo setup recente, em todos os tempos, e onde cada um morreu.
+
+    Existe porque a tela mostrava só o que virou entrada. Em 13/08 o WDO teve 50 setups
+    avaliados e 2 aprovados; o operador via os 2 e concluía que o motor estava cego. Uma
+    recusa invisível é indistinguível de cegueira.
+
+    **Não é lista de entradas alternativas.** Setup que morreu no corte é um que o motor
+    mediu e recusou, não uma oportunidade perdida — ver a nota de topo em `vigilancia.py`.
+    """
+    from . import vigilancia as vig
+
+    if not persistencia.disponivel():
+        raise HTTPException(503, "DATABASE_URL não configurada no serviço de IA")
+
+    series = {}
+    for tf in vig.TIMEFRAMES:
+        serie = persistencia.ler_candles(pedido.ativo, tf, limite=800)
+        if len(serie) >= PADRAO.tendencia_min_candles + 2:
+            series[tf] = serie
+
+    if not series:
+        raise HTTPException(422, f"histórico insuficiente para {pedido.ativo}")
+
+    return vig.para_dict(vig.varrer(series, pedido.ativo, pedido.capital))
+
+
+class PedidoAcompanhar(BaseModel):
+    ativo: Literal["WIN", "WDO"]
+    modelo: str = "rapido"
+
+
+@app.post("/acompanhar")
+def rota_acompanhar(pedido: PedidoAcompanhar) -> dict:
+    """A IA olhando as operações vivas, nos marcos.
+
+    Roda a cada virada de candle e quase sempre não faz nada: `marco_de()` só devolve um
+    marco quando algo mudou de verdade, e cada marco é único por operação. Um pregão
+    inteiro com duas operações custa ~8 chamadas ao modelo, não ~200.
+
+    **Degrada em silêncio como o resto da camada de IA.** Se o gateway cair, a operação
+    continua acontecendo e o painel continua mostrando preço, stop e alvo — o que se perde
+    é o comentário, que é acréscimo sobre uma tela que funciona inteira sem ele.
+    """
+    from . import acompanhamento as acomp
+    from . import agentes
+
+    if not persistencia.disponivel():
+        raise HTTPException(503, "DATABASE_URL não configurada no serviço de IA")
+
+    serie = persistencia.ler_candles(pedido.ativo, Timeframe.M5, limite=120)
+    if not len(serie):
+        return {"ativo": pedido.ativo, "comentados": 0, "detalhe": "sem candles"}
+
+    ultimo = serie[len(serie) - 1]
+    recentes = [serie[i].volume for i in range(max(0, len(serie) - 20), len(serie))]
+    volume_medio = sum(recentes) / len(recentes) if recentes else 0.0
+
+    comentados, erros = [], []
+    for linha in persistencia.sinais_para_acompanhar(pedido.ativo):
+        ja_vistos = set(linha["marcos"] or [])
+        estado = acomp.EstadoOperacao(
+            sinal_id=str(linha["id"]),
+            ativo=linha["ativo"],
+            padrao=linha["padraoNome"],
+            direcao=linha["direcao"],
+            status=linha["status"],
+            entrada=float(linha["entrada"]),
+            stop=float(linha["stop"]),
+            alvo=float(linha["alvo"]),
+            risco_pontos=float(linha["riscoPontos"]),
+            preco_atual=ultimo.fechamento,
+            volume_atual=ultimo.volume,
+            volume_medio=volume_medio,
+            candles_desde_emissao=sum(1 for c in serie.candles if c.ts > linha["ts"]),
+            # Encerrada usa o preço de SAÍDA, não o de agora: descrever uma operação
+            # fechada pelo último candle do dia dá número errado com cara de certo.
+            preco_saida=(
+                float(linha["precoSaida"]) if linha["precoSaida"] is not None else None
+            ),
+            # EXPIRADO nunca virou trade. As contas de progresso funcionam mesmo assim e
+            # devolvem ficção sobre uma operação que não aconteceu.
+            acionou=linha["status"] != "EXPIRADO",
+            resultado_r_liquido=(
+                float(linha["resultadoR"]) if linha["resultadoR"] is not None else None
+            ),
+        )
+
+        # `status_anterior` sai dos marcos já gravados, não de memória do processo: o
+        # serviço reinicia e a operação continua viva. Se `nasceu` já foi comentado, o
+        # sinal não é mais novo para efeito de marco.
+        anterior = None if not ja_vistos else linha["status"]
+        marco = acomp.marco_de(estado, anterior, ja_vistos)
+        if marco is None:
+            continue
+
+        try:
+            comentario = agentes.acompanhar(
+                marco, estado, persistencia.ultima_leitura(estado.sinal_id), pedido.modelo
+            )
+        except Exception as erro:  # noqa: BLE001
+            erros.append(f"{marco.value}: {str(erro)[:120]}")
+            continue
+
+        if persistencia.gravar_acompanhamento(
+            estado.sinal_id, comentario, estado.progresso_ate_alvo, estado.volume_relativo
+        ):
+            comentados.append({"sinalId": estado.sinal_id, **comentario})
+
+    return {
+        "ativo": pedido.ativo,
+        "comentados": len(comentados),
+        "itens": comentados,
+        "erros": erros,
+    }
+
+
 @app.post("/analisar")
 def rota_analisar(pedido: PedidoAnalise) -> dict:
     if not persistencia.disponivel():
@@ -401,11 +551,18 @@ def rota_analisar(pedido: PedidoAnalise) -> dict:
     padroes.CALIBRACAO.update(persistencia.carregar_calibracao(pedido.ativo, tf))
 
     serie = persistencia.ler_candles(pedido.ativo, tf, limite=5000)
+
+    # A poda do candle em formação mora dentro de `analisar()`, não aqui: o coletor
+    # importa a função direto e nunca passa por esta rota. Duplicar a regra nos dois
+    # lugares seria pedir para elas divergirem.
+    #
+    # `/raciocinio` continua vendo a série completa, com o candle vivo — lá a pergunta é
+    # "o que está acontecendo agora", não "abrir posição".
     if len(serie) < PADRAO.tendencia_min_candles:
         raise HTTPException(
             422,
-            f"histórico insuficiente: {len(serie)} candles de {pedido.ativo} {tf.rotulo}. "
-            "Rode o coletor (python -m trader_ai.coletor) ou importe um CSV.",
+            f"histórico insuficiente: {len(serie)} candles fechados de {pedido.ativo} "
+            f"{tf.rotulo}. Aguarde o próximo fechamento de candle ou importe um CSV.",
         )
 
     analise = analisar(serie, capital=pedido.capital, ultimos=pedido.ultimos)
@@ -429,6 +586,9 @@ def rota_analisar(pedido: PedidoAnalise) -> dict:
             {
                 "tendencia": analise.contexto.tendencia.value,
                 "forcaTendencia": round(analise.contexto.forca_tendencia, 3),
+                # O ADX bruto vai junto porque `forcaTendencia` está noutra escala e sem
+                # ele não há como conferir o veredito contra o limiar de lateralidade.
+                "adx": round(analise.contexto.adx, 1),
                 "atr": round(analise.contexto.atr, 2),
                 "regimeVolatilidade": round(analise.contexto.regime_volatilidade, 3),
                 "janelaPregao": analise.contexto.janela_pregao,

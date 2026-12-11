@@ -53,6 +53,13 @@ class Operacao:
     preco_saida: float | None = None
     resultado_pontos: float = 0.0
     resultado_reais: float = 0.0
+    """Já LÍQUIDO de corretagem, emolumento e deslize."""
+
+    custo_reais: float = 0.0
+    """Corretagem + emolumento + deslize desta operação, ida e volta."""
+
+    risco_reais: float = 0.0
+    """`risco_pontos × valor_ponto × contratos` — o denominador do R."""
 
     @property
     def acionada(self) -> bool:
@@ -64,11 +71,41 @@ class Operacao:
 
     @property
     def resultado_em_r(self) -> float:
-        """Resultado em múltiplos do risco. É a unidade que permite comparar trades de
-        tamanhos diferentes — e a única que faz sentido somar."""
+        """Resultado BRUTO em múltiplos do risco — **antes do custo**.
+
+        Historicamente é este o número que o projeto reporta como "expectância", e é
+        preciso saber o que ele não contém. Toda a estranheza de "+0,088R mas −R$ 2.329"
+        mora aqui: o R é bruto e o dinheiro é líquido, duas bases contábeis lado a lado
+        na mesma tabela. Ver `resultado_em_r_liquido` e docs/ESTUDOS.md §8.
+        """
         if not self.acionada or self.sinal.risco_pontos <= 0:
             return 0.0
         return self.resultado_pontos / self.sinal.risco_pontos
+
+    @property
+    def resultado_em_r_liquido(self) -> float:
+        """O R que sobra depois do custo. É este que decide se a operação vale a pena."""
+        if not self.acionada or self.risco_reais <= 0:
+            return 0.0
+        return self.resultado_reais / self.risco_reais
+
+    @property
+    def custo_em_r(self) -> float:
+        """Quanto o custo comeu, em múltiplos do risco.
+
+        **Depende só da distância do stop, não do número de contratos** — eles se cancelam
+        entre numerador e denominador. Um stop de 5 pontos no WDO custa 0,24R por operação;
+        um de 20 pontos custa 0,06R. É o mesmo motor, o mesmo custo por contrato, e quatro
+        vezes o atrito.
+        """
+        if not self.acionada or self.risco_reais <= 0:
+            return 0.0
+        return self.custo_reais / self.risco_reais
+
+    # Nota: `custo_reais / risco_reais` e `Instrumento.custo_em_r(risco_pontos)` são a
+    # mesma conta por caminhos diferentes — aqui os contratos aparecem nos dois termos e
+    # se cancelam. Mantidos separados porque este lado já tem os reais calculados e
+    # reconverter seria trabalho a troco de nada.
 
 
 @dataclass
@@ -131,10 +168,27 @@ class Resultado:
 
     @property
     def expectancia_r(self) -> float:
+        """BRUTA, sem custo. Ver `expectancia_r_liquida`."""
         feitas = self.acionadas
         if not feitas:
             return 0.0
         return sum(o.resultado_em_r for o in feitas) / len(feitas)
+
+    @property
+    def expectancia_r_liquida(self) -> float:
+        """Expectância depois do custo — o número que decide se o motor ganha dinheiro."""
+        feitas = self.acionadas
+        if not feitas:
+            return 0.0
+        return sum(o.resultado_em_r_liquido for o in feitas) / len(feitas)
+
+    @property
+    def custo_medio_em_r(self) -> float:
+        """O atrito médio por operação, em R. É o piso que a expectância bruta precisa bater."""
+        feitas = self.acionadas
+        if not feitas:
+            return 0.0
+        return sum(o.custo_em_r for o in feitas) / len(feitas)
 
     @property
     def rebaixamento_maximo(self) -> float:
@@ -159,7 +213,9 @@ class Resultado:
             f"  sinais gerados .... {len(self.operacoes)}",
             f"  acionados ......... {len(feitas)}",
             f"  taxa de acerto .... {self.taxa_acerto:.1%}",
-            f"  expectância ....... {self.expectancia_r:+.2f} R por operação",
+            f"  expectância bruta . {self.expectancia_r:+.3f} R por operação",
+            f"  custo médio ....... {self.custo_medio_em_r:.3f} R por operação",
+            f"  expectância LÍQUIDA {self.expectancia_r_liquida:+.3f} R  <- o que decide",
             f"  resultado ......... R$ {self.resultado_reais:+.2f}",
             f"  rebaixamento máx .. R$ {self.rebaixamento_maximo:+.2f}",
             "",
@@ -242,6 +298,7 @@ def _fechar(
         else sinal.entrada - preco_saida
     )
     bruto = inst.reais(pontos, sinal.contratos)
+    custo = inst.custo_total(sinal.contratos)
     return Operacao(
         sinal=sinal,
         desfecho=desfecho,
@@ -249,7 +306,9 @@ def _fechar(
         indice_saida=indice_saida,
         preco_saida=preco_saida,
         resultado_pontos=pontos,
-        resultado_reais=bruto - inst.custo_total(sinal.contratos),
+        resultado_reais=bruto - custo,
+        custo_reais=custo,
+        risco_reais=inst.reais(sinal.risco_pontos, sinal.contratos),
     )
 
 
@@ -369,12 +428,42 @@ def calibrar(resultado: Resultado, lim: Limiares = PADRAO) -> dict[str, tuple[fl
     return calibrado
 
 
+def calibrar_janelas(resultado: Resultado, lim: Limiares = PADRAO) -> dict[str, float]:
+    """Deriva o peso de cada janela do pregão da expectância medida nela.
+
+    `peso = 1 + k × expectância_R`, travado entre piso e teto. Uma janela que mediu
+    +0,20R sai com 1,20; uma que mediu −0,20R sai com 0,80.
+
+    **Só entra janela com amostra suficiente**, e as demais valem 1.0 — não o palpite de
+    `JANELAS_B3`. Os palpites foram calibrados sobre a base deslocada 3 horas e cada um
+    ficou preso à janela errada; misturá-los com medição boa produziria um vetor de pesos
+    metade evidência e metade artefato, sem nada na tela dizendo qual peso é qual.
+
+    Quem chama é `walk_forward`, com o resultado do **treino**. Derivar da base inteira e
+    depois medir na base inteira seria ajustar e testar no mesmo dado — exatamente o que
+    o walk-forward existe para impedir.
+    """
+    medido: dict[str, float] = {}
+    for rotulo, estatistica in resultado.por_janela.items():
+        if estatistica.n < lim.amostra_minima_janela:
+            continue
+        peso = 1.0 + lim.peso_janela_k * estatistica.expectancia_r
+        medido[rotulo] = min(lim.peso_janela_teto, max(lim.peso_janela_piso, peso))
+    ctx_mod.CALIBRACAO_JANELA.update(medido)
+    return medido
+
+
 @dataclass
 class JanelaWalkForward:
     indice: int
     treino: Resultado
     teste: Resultado
     calibrado: dict[str, tuple[float, int]]
+    janelas_calibradas: dict[str, float] = field(default_factory=dict)
+    """Peso por janela do pregão derivado do treino desta janela do walk-forward.
+
+    Guardado para inspeção: um peso que muda de sinal entre janelas consecutivas é
+    assinatura de ruído, e sem este campo isso não seria observável."""
 
 
 def walk_forward(
@@ -403,25 +492,35 @@ def walk_forward(
 
     saida: list[JanelaWalkForward] = []
     calibracao_anterior = dict(padroes.CALIBRACAO)
+    janelas_anteriores = dict(ctx_mod.CALIBRACAO_JANELA)
 
     try:
         for k in range(janelas - 1):
             treino_candles = serie.candles[k * tamanho : (k + 1) * tamanho]
             teste_candles = serie.candles[(k + 1) * tamanho : (k + 2) * tamanho]
 
+            # O treino roda SEM calibração — é ele que produz a medição. Limpar as duas
+            # também impede que a janela `k` herde os pesos da `k-1` e o walk-forward
+            # acumule ajuste em vez de refazê-lo a cada passo.
             padroes.CALIBRACAO.clear()
+            ctx_mod.CALIBRACAO_JANELA.clear()
             treino = rodar(
                 Serie(serie.ativo, serie.timeframe, treino_candles), capital, lim
             )
             calibrado = calibrar(treino, lim)
+            janelas_calibradas = calibrar_janelas(treino, lim)
 
             teste = rodar(
                 Serie(serie.ativo, serie.timeframe, teste_candles), capital, lim
             )
-            saida.append(JanelaWalkForward(k, treino, teste, calibrado))
+            saida.append(
+                JanelaWalkForward(k, treino, teste, calibrado, janelas_calibradas)
+            )
     finally:
         # Não deixar a calibração da última janela vazando para o resto do processo.
         padroes.CALIBRACAO.clear()
         padroes.CALIBRACAO.update(calibracao_anterior)
+        ctx_mod.CALIBRACAO_JANELA.clear()
+        ctx_mod.CALIBRACAO_JANELA.update(janelas_anteriores)
 
     return saida

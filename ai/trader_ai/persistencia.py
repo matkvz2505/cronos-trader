@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
+from .instrumentos import resolver
 from .tipos import Candle, Serie, Timeframe
 
 _URL_ENV = "DATABASE_URL"
@@ -383,16 +384,30 @@ def atualizar_sinais_abertos(ativo: str, timeframe: Timeframe, serie: Serie) -> 
 
             if novo_status:
                 resultado = None
+                resultado_r = None
+                custo_r = None
                 if preco_saida is not None:
                     resultado = (preco_saida - entrada) if compra else (entrada - preco_saida)
+                    # O R LÍQUIDO é gravado aqui, e não recalculado pelo backend.
+                    #
+                    # Converter ponto em real é conhecimento de `instrumentos.py` — um
+                    # ponto de WDO vale 50× um de WIN — e o custo em R depende só da
+                    # distância do stop. Duplicar essas duas regras no Node produziria
+                    # duas implementações da mesma conta, e elas divergem em uma semana.
+                    risco = abs(entrada - stop)
+                    if risco > 0:
+                        inst = resolver(ativo)
+                        custo_r = inst.custo_em_r(risco)
+                        resultado_r = inst.resultado_em_r(resultado, risco)
                 cur.execute(
                     """
                     UPDATE sinais
                     SET status = %s::"StatusSinal", "precoSaida" = %s,
-                        "resultadoPontos" = %s, "fechadoEm" = NOW()
+                        "resultadoPontos" = %s, "resultadoR" = %s, "custoR" = %s,
+                        "fechadoEm" = NOW()
                     WHERE id = %s
                     """,
-                    (novo_status, preco_saida, resultado, sinal_id),
+                    (novo_status, preco_saida, resultado, resultado_r, custo_r, sinal_id),
                 )
                 contagem[novo_status.lower()] = contagem.get(novo_status.lower(), 0) + 1
             elif acionado and status != "ACIONADO":
@@ -403,6 +418,47 @@ def atualizar_sinais_abertos(ativo: str, timeframe: Timeframe, serie: Serie) -> 
 
         conn.commit()
         return {k: v for k, v in contagem.items() if v}
+
+
+
+def preencher_resultado_r() -> int:
+    """Calcula `resultadoR`/`custoR` dos sinais já fechados que não os têm.
+
+    Roda uma vez depois da migration. Sem isto o histórico existente sai do placar: a
+    consulta de desempenho passou a exigir `resultadoR` — de propósito, para não misturar
+    duas fórmulas na mesma média — e sinais fechados antes da coluna existir ficariam de
+    fora para sempre.
+
+    Não é reprocessamento nem reinterpretação: `resultadoPontos` e `riscoPontos` já estão
+    gravados e são o que aconteceu. O que faltava era a conversão para R líquido, que
+    depende de `instrumentos.py`.
+
+        python -c "from trader_ai import persistencia; print(persistencia.preencher_resultado_r())"
+    """
+    with conexao() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, ativo, "resultadoPontos", "riscoPontos"
+            FROM sinais
+            WHERE "resultadoR" IS NULL
+              AND "resultadoPontos" IS NOT NULL
+              AND "riscoPontos" > 0
+            """
+        )
+        pendentes = cur.fetchall()
+        atualizados = 0
+        for sinal_id, ativo, resultado_pontos, risco_pontos in pendentes:
+            risco = float(risco_pontos)
+            inst = resolver(ativo)
+            custo_r = inst.custo_em_r(risco)
+            resultado_r = inst.resultado_em_r(float(resultado_pontos), risco)
+            cur.execute(
+                'UPDATE sinais SET "resultadoR" = %s, "custoR" = %s WHERE id = %s',
+                (resultado_r, custo_r, sinal_id),
+            )
+            atualizados += 1
+        conn.commit()
+        return atualizados
 
 
 # ---------------------------------------------------------------------------
@@ -532,3 +588,191 @@ def carregar_calibracao(ativo: str, timeframe: Timeframe) -> dict[str, tuple[flo
             linha[0]: (float(linha[1]), int(linha[2]), float(linha[3]))
             for linha in cur.fetchall()
         }
+
+
+def sinais_para_acompanhar(ativo: str) -> list[dict[str, Any]]:
+    """Sinais vivos ou recém-encerrados, com os marcos que já foram comentados.
+
+    Traz os encerrados de hoje junto porque o marco `desfecho` só existe depois de o sinal
+    fechar — filtrar por status aberto perderia exatamente o comentário mais útil, que é o
+    que fecha a conta da operação.
+    """
+    with conexao() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.id, s.ativo, s."padraoNome", s.direcao::text, s.status::text,
+                   s.entrada, s.stop, s.alvo, s."riscoPontos", s.ts, s."precoSaida", s."resultadoR",
+                   COALESCE(
+                       ARRAY_AGG(a.marco) FILTER (WHERE a.marco IS NOT NULL),
+                       ARRAY[]::text[]
+                   ) AS marcos
+            FROM sinais s
+            LEFT JOIN acompanhamentos_sinal a ON a."sinalId" = s.id
+            WHERE s.ativo = %s
+              AND (s.status IN ('ABERTO', 'ACIONADO') OR s."fechadoEm" >= %s)
+            GROUP BY s.id
+            ORDER BY s.ts DESC
+            """,
+            (ativo, datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)),
+        )
+        colunas = [d[0] for d in cur.description]
+        return [dict(zip(colunas, linha, strict=False)) for linha in cur.fetchall()]
+
+
+def ultima_leitura(sinal_id: str) -> str | None:
+    """O texto do último marco comentado — vai no prompt para o modelo não se repetir."""
+    with conexao() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT leitura FROM acompanhamentos_sinal WHERE "sinalId" = %s '
+            "ORDER BY \"criadoEm\" DESC LIMIT 1",
+            (sinal_id,),
+        )
+        linha = cur.fetchone()
+        return linha[0] if linha else None
+
+
+def gravar_acompanhamento(
+    sinal_id: str, comentario: dict[str, Any], progresso_r: float, volume_relativo: float
+) -> bool:
+    """Grava um comentário de marco. Devolve `False` se aquele marco já existia.
+
+    `ON CONFLICT DO NOTHING` na chave `(sinalId, marco)` é a trava que impede o
+    `meio_caminho` de virar spam: o preço oscila em torno da metade do caminho justamente
+    quando está na metade do caminho, e sem isto cada oscilação viraria uma chamada de LLM.
+    """
+    with conexao() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO acompanhamentos_sinal
+                (id, "sinalId", marco, leitura, atencao, "progressoR",
+                 "volumeRelativo", modelo, tokens)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT ("sinalId", marco) DO NOTHING
+            """,
+            (
+                str(uuid.uuid4()),
+                sinal_id,
+                comentario["marco"],
+                comentario.get("leitura", ""),
+                comentario.get("atencao", ""),
+                round(progresso_r, 4),
+                round(volume_relativo, 3),
+                comentario.get("modelo", "?"),
+                int(comentario.get("tokens", 0)),
+            ),
+        )
+        return cur.rowcount > 0
+
+
+def gravar_fluxo(ativo: str, timeframe: Timeframe, candles: list[Any]) -> int:
+    """Persiste a agressão consolidada. Upsert por `(ativo, timeframe, ts)`.
+
+    Sobrescreve em vez de ignorar conflito, ao contrário de `gravar_sinais`: o candle vivo
+    é regravado a cada ciclo e a leitura mais recente é a mais completa. Um sinal é uma
+    decisão congelada; fluxo é uma contagem que só cresce até o candle fechar.
+    """
+    if not candles:
+        return 0
+
+    with conexao() as conn, conn.cursor() as cur:
+        for c in candles:
+            cur.execute(
+                """
+                INSERT INTO fluxo_candles
+                    (ativo, timeframe, ts, "volumeCompra", "volumeVenda", negocios, fonte)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (ativo, timeframe, ts) DO UPDATE SET
+                    "volumeCompra" = EXCLUDED."volumeCompra",
+                    "volumeVenda"  = EXCLUDED."volumeVenda",
+                    negocios       = EXCLUDED.negocios,
+                    fonte          = EXCLUDED.fonte
+                """,
+                (
+                    ativo,
+                    timeframe.name,
+                    c.ts,
+                    c.volume_compra,
+                    c.volume_venda,
+                    c.negocios,
+                    c.fonte.value,
+                ),
+            )
+        return len(candles)
+
+
+def ler_fluxo(ativo: str, timeframe: Timeframe, limite: int = 60) -> list[Any]:
+    """Os últimos `FluxoCandle` do ativo, do mais antigo para o mais novo.
+
+    Devolve lista vazia quando não há fluxo — e isso é estado normal, não erro: nem toda
+    corretora entrega tick a tick, e o motor opera sem essa camada.
+    """
+    from .fluxo import FluxoCandle, FonteAgressao
+
+    with conexao() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT f.ts, f."volumeCompra", f."volumeVenda", f.negocios, f.fonte,
+                   c.abertura, c.maxima, c.minima, c.fechamento
+            FROM fluxo_candles f
+            LEFT JOIN candles c
+              ON c.ativo = f.ativo AND c.timeframe = f.timeframe AND c.ts = f.ts
+            WHERE f.ativo = %s AND f.timeframe = %s
+            ORDER BY f.ts DESC
+            LIMIT %s
+            """,
+            (ativo, timeframe.name, limite),
+        )
+        linhas = cur.fetchall()
+
+    saida = []
+    for ts, compra, venda, negocios, fonte, ab, mx, mn, fc in reversed(linhas):
+        saida.append(
+            FluxoCandle(
+                ts=ts,
+                volume_compra=float(compra),
+                volume_venda=float(venda),
+                negocios=int(negocios),
+                fonte=FonteAgressao(fonte),
+                preco_abertura=float(ab or 0.0),
+                preco_maxima=float(mx or 0.0),
+                preco_minima=float(mn or 0.0),
+                preco_fechamento=float(fc or 0.0),
+            )
+        )
+    return saida
+
+
+def estado_do_dia(ativo: str, capital: float) -> Any:
+    """Reconstrói o `EstadoDoDia` a partir do que já foi operado hoje.
+
+    Existe porque os limites de risco — perda diária máxima e teto de trades — só valiam
+    no **backtest**. O caminho ao vivo chamava `montar()` sem `estado`, então o motor
+    seguia emitindo sinal depois do sétimo trade e depois de estourar a perda do dia.
+
+    Sai do banco e não de memória de propósito: o coletor reinicia, o container reinicia,
+    e o operador não. Um limite de risco que zera quando o processo cai não é limite.
+    """
+    from .decisao import EstadoDoDia
+
+    hoje = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    with conexao() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(
+                       CASE WHEN "resultadoPontos" IS NULL THEN 0
+                            ELSE "resultadoPontos" * contratos END), 0),
+                   COUNT(*)
+            FROM sinais
+            WHERE ativo = %s AND ts >= %s AND status IN ('ALVO', 'STOP')
+            """,
+            (ativo, hoje),
+        )
+        pontos, trades = cur.fetchone()
+
+    from .instrumentos import resolver
+
+    inst = resolver(ativo)
+    estado = EstadoDoDia(dia=hoje.date(), capital=capital)
+    estado.resultado_reais = float(pontos or 0.0) * inst.valor_ponto
+    estado.trades = int(trades or 0)
+    return estado

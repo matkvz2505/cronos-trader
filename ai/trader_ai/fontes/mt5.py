@@ -20,9 +20,13 @@ from __future__ import annotations
 import os
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from ..tipos import Candle, Serie, Timeframe
+
+if TYPE_CHECKING:
+    from ..fluxo import FluxoCandle
 from .base import FonteIndisponivel
 from .contratos import codigo_vigente, em_rollover, simbolo_continuo, vencimento
 
@@ -108,6 +112,31 @@ def _timeframe_mt5(tf: Timeframe):
     if tf not in mapa:
         raise ValueError(f"timeframe não suportado pelo adapter: {tf}")
     return mapa[tf]
+
+
+TICK_FLAG_BUY = 32
+TICK_FLAG_SELL = 64
+"""Quem **agrediu** o negócio, carimbado pela bolsa.
+
+Duplicados aqui em vez de lidos de `mt5.TICK_FLAG_BUY` porque `import MetaTrader5`
+acontece dentro das funções — o pacote é Windows-only e importá-lo no topo quebraria o
+motor em container, onde 441 testes rodam. `_conferir_flags()` valida os valores contra o
+pacote quando ele existe, para o dia em que a MetaQuotes mudar a numeração.
+"""
+
+
+def _conferir_flags() -> None:
+    """Falha alto se as constantes divergirem do pacote. Silêncio aqui seria pior:
+    classificação de agressão errada não levanta erro, só produz delta invertido."""
+    import MetaTrader5 as mt5  # noqa: N813
+
+    for nome, valor in (("TICK_FLAG_BUY", TICK_FLAG_BUY), ("TICK_FLAG_SELL", TICK_FLAG_SELL)):
+        real = getattr(mt5, nome, None)
+        if real is not None and real != valor:
+            raise RuntimeError(
+                f"{nome} mudou no pacote MetaTrader5: {real} != {valor}. "
+                "A classificação de agressão está invertida até isto ser corrigido."
+            )
 
 
 def hora_do_servidor(epoch: int) -> datetime:
@@ -421,6 +450,71 @@ class MetaTrader5Fonte:
                 f"sem dados para {simbolo} entre {inicio} e {fim}: {mt5.last_error()}"
             )
         return Serie(ativo.strip().upper()[:3], timeframe, _converter(barras))
+
+    def fluxo(
+        self, ativo: str, timeframe: Timeframe, candles: int = 40
+    ) -> list[FluxoCandle]:
+        """Agressão comprador × vendedor, consolidada por candle.
+
+        Lê tick a tick (`copy_ticks_range` com `COPY_TICKS_TRADE`) e agrega na hora. Não
+        guardamos os ticks: um pregão de WDO passa de 100 mil negócios, e a pergunta é
+        sempre por candle. Ver a nota em `fluxo.consolidar`.
+
+        `COPY_TICKS_TRADE` e não `COPY_TICKS_ALL`: só interessa negócio fechado. As
+        atualizações de book (bid/ask sem execução) são a maioria esmagadora do volume de
+        ticks e não carregam agressão nenhuma — puxá-las multiplicaria o tráfego para
+        depois descartá-las em `consolidar`.
+
+        Degrada devolvendo lista vazia em vez de levantar: sem fluxo o motor opera igual,
+        só perde uma camada de leitura. Derrubar o ciclo do coletor porque a corretora não
+        serve tick seria trocar um acréscimo por uma parada.
+        """
+        from ..fluxo import consolidar
+
+        self._garantir_conexao()
+        mt5 = _mt5()
+        _conferir_flags()
+
+        simbolo = self._simbolo_para_leitura(ativo, timeframe)
+        duracao = timedelta(minutes=timeframe.value)
+
+        # Alinha o início ao começo do candle: `ts` daqui precisa casar com o `ts` do OHLC
+        # para o join no banco funcionar. Um offset de segundos quebraria tudo em silêncio.
+        agora = datetime.now()
+        fim = agora.replace(second=0, microsecond=0)
+        fim -= timedelta(minutes=fim.minute % timeframe.value)
+        inicio = fim - duracao * candles
+
+        try:
+            ticks = mt5.copy_ticks_range(simbolo, inicio, fim, mt5.COPY_TICKS_TRADE)
+        except Exception:  # noqa: BLE001
+            return []
+        if ticks is None or len(ticks) == 0:
+            return []
+
+        # O `time` do tick tem a mesma armadilha de fuso das barras: é o relógio do
+        # servidor codificado como se fosse UTC. Ver `hora_do_servidor`.
+        baldes: dict[datetime, list[dict]] = {}
+        for t in ticks:
+            momento = hora_do_servidor(int(t["time"]))
+            chave = momento.replace(second=0, microsecond=0)
+            chave -= timedelta(minutes=chave.minute % timeframe.value)
+            baldes.setdefault(chave, []).append(
+                {
+                    "last": float(t["last"]),
+                    "bid": float(t["bid"]),
+                    "ask": float(t["ask"]),
+                    "volume": float(t["volume"]),
+                    "flags": int(t["flags"]),
+                }
+            )
+
+        saida = []
+        for chave in sorted(baldes):
+            consolidado = consolidar(baldes[chave], chave, timeframe.value)
+            if consolidado is not None:
+                saida.append(consolidado)
+        return saida
 
     def ultimo_preco(self, ativo: str) -> float:
         """Último preço negociado — para acompanhar posição entre fechamentos de candle."""

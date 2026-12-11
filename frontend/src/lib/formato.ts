@@ -26,9 +26,44 @@ export function reais(valor: number | null | undefined): string {
   });
 }
 
+/** Recebe **fração** (0,42 → "42.0%"). Para valor já em pontos percentuais, use
+ *  `variacaoPercentual` — misturar as duas é o erro que a função abaixo existe para evitar. */
 export function percentual(valor: number | null | undefined, casas = 1): string {
   if (valor === null || valor === undefined) return '—';
   return `${(valor * 100).toFixed(casas)}%`;
+}
+
+/**
+ * Recebe valor **já em pontos percentuais** (0,05 → "+0.05%"), com sinal explícito.
+ *
+ * Existe porque `tick.variacaoDia` vem do servidor em pontos percentuais, e `percentual()`
+ * espera fração. Quem chamava `percentual(variacaoDia)` publicava **4.8%** onde o mercado
+ * andou **0,05%** — um erro de cem vezes, numa tela de decisão financeira, com cara de
+ * número legítimo. Aconteceu na tela de Mercado em 02/09/2026.
+ *
+ * A `BarraDeEstado` já contornava com `percentual(variacao / 100)`. Um `/100` solto no
+ * meio de um JSX é a definição de armadilha: quem copia a linha para outra tela não copia
+ * o motivo. É a regra 7 do `CLAUDE.md` aplicada ao código — a escala tem que estar no nome,
+ * não na cabeça de quem lê.
+ */
+export function variacaoPercentual(valor: number | null | undefined, casas = 2): string {
+  if (valor === null || valor === undefined) return '—';
+  return `${valor >= 0 ? '+' : ''}${valor.toFixed(casas)}%`;
+}
+
+/**
+ * Idade em minutos → texto na maior unidade que ainda faz sentido.
+ *
+ * `467 horas` é tecnicamente correto e humanamente inútil: ninguém converte isso para "19
+ * dias" de cabeça, e o número grande sozinho não comunica "esta base está parada há quase
+ * três semanas". A barra de estado já dizia "há 19d" enquanto o aviso ao lado dizia "467
+ * horas" — dois textos, o mesmo fato, na mesma tela.
+ */
+export function idadeLegivel(minutos: number): string {
+  if (minutos < 60) return `${minutos.toFixed(0)} minutos`;
+  if (minutos < 48 * 60) return `${(minutos / 60).toFixed(0)} horas`;
+  const dias = Math.round(minutos / 1440);
+  return `${dias} dia${dias === 1 ? '' : 's'}`;
 }
 
 /** Expectância sempre com sinal explícito: `+0,42R` lê diferente de `0,42R`. */

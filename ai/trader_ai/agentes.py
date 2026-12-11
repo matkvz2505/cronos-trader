@@ -233,3 +233,42 @@ def disponivel() -> bool:
             return r.status == 200
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
+
+
+def acompanhar(marco, estado, anterior: str | None = None, modelo: str = "rapido") -> dict:
+    """Um comentário curto sobre uma operação viva, num marco.
+
+    Modelo `rapido` e `max_tokens` apertado de propósito: a pergunta é estreita e o volume
+    de chamadas é maior que o da narrativa. Cuidado do CLAUDE.md que se aplica aqui — **não
+    usar modelo de raciocínio neste slot**: o `qwen3-32b` gastava 183 tokens *pensando*
+    para responder "OK", e com teto apertado a resposta volta vazia.
+
+    Levanta `IAIndisponivel` como o resto do módulo. Quem chama trata e segue — o
+    acompanhamento é observação sobre uma operação que existe sem ele.
+    """
+    from .acompanhamento import INSTRUCAO, prompt_do_marco
+
+    mensagens = [
+        {"role": "system", "content": INSTRUCAO},
+        {"role": "user", "content": prompt_do_marco(marco, estado, anterior)},
+    ]
+    # 500 e nao 220: o marco `nasceu` carrega mais contexto que o `desfecho` e o modelo
+    # estoura duas frases com facilidade. Em 13/08, com a primeira posicao viva que este
+    # caminho viu, a resposta voltou cortada no meio — `{"leitura":"Apos 11 candles, o
+    # preco esta em 5213,5, avanco de +0,42R desde a entrada; isso re` — e o JSON quebrou.
+    #
+    # O teto nao e orcamento: cobra-se o que se usa, e os desfechos gastaram ~500 tokens
+    # de prompt + resposta. Apertar aqui nao economiza, so troca resposta por erro.
+    #
+    # Truncar e falhar alto de proposito. Remendar JSON cortado produziria meia frase
+    # apresentada como analise completa, que e pior que nao ter comentario nenhum.
+    texto, modelo_real, tokens = _chamar(mensagens, modelo, max_tokens=500)
+    dados = _extrair_json(texto)
+    return {
+        "marco": marco.value,
+        "rotulo": marco.rotulo,
+        "leitura": str(dados.get("leitura", "")).strip(),
+        "atencao": str(dados.get("atencao", "")).strip(),
+        "modelo": modelo_real,
+        "tokens": tokens,
+    }

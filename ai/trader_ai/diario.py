@@ -189,8 +189,11 @@ def _placar_e_desempenho(
             continue
         risco = float(s["riscoPontos"] or 0)
         pontos = float(s["resultadoPontos"] or 0)
-        # Resultado em R: a única unidade que permite somar trades de tamanhos diferentes.
-        r = (pontos / risco) if risco > 0 else 0.0
+        # R **líquido**, pela mesma função que o motor usa. A versão anterior calculava
+        # `pontos / risco` — bruto — duas linhas acima de um `resultado_reais` que já
+        # descontava custo. Dois números chamados de resultado, em bases diferentes,
+        # dentro do mesmo laço.
+        r = inst.resultado_em_r(pontos, risco)
         resultado_r += r
         resultado_reais += inst.reais(pontos, int(s["contratos"] or 0)) - inst.custo_total(
             int(s["contratos"] or 0)

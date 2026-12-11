@@ -67,6 +67,17 @@ class EspecPadrao:
     derivado_por_simetria: bool = False
     """O ebook descreve só uma direção; o espelho foi inferido. Ver ERRATA item 9."""
 
+    fora_do_ebook: bool = False
+    """Padrão que NÃO vem do ebook, e por isso não tem página para citar.
+
+    Existe porque `pagina_ebook = 0` sozinho seria indistinguível de metadado esquecido —
+    e três lugares imprimem a página direto (`cli`, `tese`, tela de Conhecimento). A tese
+    de um sinal escrevendo "(ebook p.0)" seria uma citação falsa num documento cuja razão
+    de existir é a procedência de cada número.
+
+    Marcado também porque muda como o padrão deve ser lido: sem autoridade de livro por
+    trás, a confiabilidade dele **só** pode vir do backtest."""
+
     observacao: str = ""
 
 
@@ -93,6 +104,7 @@ def padrao(
     tendencia: Tendencia | None = None,
     exige_gap: bool = False,
     derivado: bool = False,
+    fora_do_ebook: bool = False,
     observacao: str = "",
 ):
     """Registra o detector no catálogo e devolve a função original."""
@@ -112,6 +124,7 @@ def padrao(
             tendencia_requerida=tendencia,
             exige_gap=exige_gap,
             derivado_por_simetria=derivado,
+            fora_do_ebook=fora_do_ebook,
             observacao=observacao,
         )
         return fn
@@ -191,6 +204,11 @@ def detectar_em(
 
     for spec in CATALOGO.values():
         if ids is not None and spec.id not in ids:
+            continue
+        # Desligado por limiar: o padrão continua no catálogo (a tela de Conhecimento o
+        # lista, os testes o cobrem) e simplesmente não roda. É como o experimento
+        # consegue medir um detector novo contra a ausência dele.
+        if spec.id in lim.padroes_desligados:
             continue
         if not contexto_compativel(spec, ctx):
             continue

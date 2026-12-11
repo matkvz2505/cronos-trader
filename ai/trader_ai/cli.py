@@ -63,7 +63,7 @@ def cmd_catalogo(args) -> int:
         print(
             f"  {spec.nome:<34} {spec.n_candles}c  {spec.direcao.value:<6} "
             f"tend={tendencia:<8} prior={spec.confiabilidade_ebook:.2f}  "
-            f"p.{spec.pagina_ebook}{sufixo}"
+            f"{'fora do ebook' if spec.fora_do_ebook else f'p.{spec.pagina_ebook}'}{sufixo}"
         )
         if args.detalhado and spec.observacao:
             print(f"      {spec.observacao}")

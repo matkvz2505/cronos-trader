@@ -188,6 +188,18 @@ export interface LeituraTimeframe {
   direcaoMedias: string;
   alinhamento: number;
   contas: Conta[];
+
+  /**
+   * Candle que esta linha leu — e nos timeframes de viés ele **não** é o mais recente.
+   *
+   * O motor lê ali o último candle FECHADO, porque candle em formação contém futuro.
+   * Mostrar o horário é o que impede a linha de parecer atrasada: às 15h32 a linha de
+   * 60min fala do candle das 14h, e é essa a leitura que decidiu o viés.
+   *
+   * Vem do Python como ISO **sem** `Z` (`2026-08-10T14:00:00`), diferente dos instantes
+   * que passam pelo Prisma. Renderize sem forçar fuso — ver `lib/formato.ts`.
+   */
+  momento: string;
 }
 
 /**
@@ -398,7 +410,27 @@ export interface DesempenhoPadrao {
   ocorrencias: number;
   acertos: number;
   taxaAcerto: number;
-  expectanciaR: number;
+
+  /**
+   * Expectância **LÍQUIDA de custo**, em R. É a que decide.
+   *
+   * Já foi bruta e calculada pelo backend como `ALVO → +rr` / `STOP → −1`, o que usava o
+   * R:R planejado em vez do resultado real e não descontava atrito nenhum. O atrito não é
+   * detalhe: com o stop mediano de 9 pontos que o motor usa no WDO, ele custa 0,138R por
+   * operação contra uma expectância bruta de +0,088R.
+   *
+   * O nome carrega `Liquida` porque `expectanciaR` sem qualificador significa BRUTO em
+   * todo o resto da API e em todo o `docs/ESTUDOS.md`. Um nome com duas escalas é o
+   * defeito que este produto já teve com o ADX.
+   */
+  expectanciaLiquidaR: number;
+
+  /** BRUTA, para comparar com os estudos — que são todos brutos. */
+  expectanciaBrutaR: number;
+
+  /** Atrito médio em R. A diferença entre as duas acima é exatamente ele. */
+  custoR: number;
+
   suficiente: boolean;
 }
 
@@ -443,4 +475,100 @@ export interface ResultadoBacktest {
   rebaixamentoMax?: number;
   aviso?: string;
   relatorio: string;
+}
+
+/**
+ * Um comentário da IA sobre uma operação viva, num marco.
+ *
+ * Quatro por operação — `nasceu`, `acionou`, `meio_caminho`, `desfecho` — e não um por
+ * candle. A regra de qual marco dispara mora no motor (`acompanhamento.py`); o backend
+ * e a tela só leem.
+ */
+export interface Acompanhamento {
+  id: string;
+  sinalId: string;
+  marco: 'nasceu' | 'acionou' | 'meio_caminho' | 'desfecho';
+  leitura: string;
+  atencao: string;
+  /** Onde o preço estava entre stop e alvo, em múltiplos do risco. */
+  progressoR: number;
+  /**
+   * Volume do candle contra a média recente. É `tick_volume` — **contagem de negócios,
+   * sem separar compra de venda**. Nunca rotule como "força compradora" na tela.
+   */
+  volumeRelativo: number;
+  modelo: string;
+  tokens: number;
+  criadoEm: string;
+  ativo: Ativo;
+  padraoNome: string;
+  direcao: Direcao;
+  status: StatusSinal;
+}
+
+/**
+ * Um setup que o motor viu, com o veredito e a distância até virar entrada.
+ *
+ * **Não é uma entrada alternativa.** Setup que morreu no corte foi medido e recusado — a
+ * lista existe para tornar a recusa visível, não para sugerir o que operar.
+ */
+export interface CandidatoEntrada {
+  ativo: string;
+  timeframe: string;
+  ts: string;
+  hora: string;
+  padrao: string;
+  padraoId: string;
+  direcao: 'alta' | 'baixa' | 'neutra';
+  forca: number;
+  score: number;
+  corte: number;
+  /** Quanto faltou de score para passar. Negativo = passou do corte. */
+  faltouScore: number;
+  /** Em qual camada morreu: `vetado` · `score` · `mtf` · `rr` · `aprovado`. */
+  estagio: 'vetado' | 'score' | 'mtf' | 'rr' | 'aprovado';
+  motivo: string;
+  faltou: string;
+  tendencia: string;
+  janelaPregao: string;
+  entrada: number | null;
+  stop: number | null;
+  alvo: number | null;
+  rr: number | null;
+}
+
+export interface Varredura {
+  ativo: string;
+  momento: string;
+  total: number;
+  porEstagio: Record<string, number>;
+  aprovados: number;
+  /** Recusados a menos de 0,05 de score do corte. */
+  noFio: number;
+  candidatos: CandidatoEntrada[];
+}
+
+/** Um preço de referência da régua do dia, com o motivo de ele existir. */
+export interface NivelDoDia {
+  preco: number;
+  rotulo: string;
+  origem: string;
+  distancia: number;
+}
+
+/**
+ * A régua do dia. Níveis de referência, **não sinais** — o motor ainda não pontua
+ * proximidade de nível, e não vai pontuar antes de o walk-forward dizer que ajuda.
+ */
+export interface Regua {
+  ativo: string;
+  momento: string;
+  precoAtual: number;
+  gapAberto: boolean;
+  /** BC consultando dealers: 10h, 11h, 12h e 13h, 10 minutos cada. */
+  janelaPtax: boolean;
+  maisProximo: { preco: number; rotulo: string } | null;
+  acima: NivelDoDia[];
+  abaixo: NivelDoDia[];
+  todos: { preco: number; rotulo: string; origem: string }[];
 }

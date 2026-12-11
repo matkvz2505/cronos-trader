@@ -102,6 +102,37 @@ def indice_fechado_em(serie: Serie, ts: datetime) -> int | None:
     return i if i >= 0 else None
 
 
+def somente_fechados(serie: Serie, agora: datetime | None = None) -> Serie:
+    """A série sem o candle que ainda está em formação.
+
+    **Obrigatória no caminho de emissão de sinal**, e a razão está gravada no pregão de
+    10/08/2026. Às 15h28 o candle das 15h25 do WDO tinha sombra superior e corpo pequeno:
+    o motor leu **Estrela Cadente** e vendeu. Às 15h30 o mesmo candle fechou
+    `abertura 5142,00 · máxima 5143,00 · mínima 5142,00 · fechamento 5143,00` — corpo
+    ocupando 100% do range, um **Marubozu de Alta**. O motor então comprou.
+
+    Duas ordens opostas, no mesmo candle, com 85 segundos de diferença, e **as duas foram
+    estopadas**. A Estrela Cadente nunca existiu: era um candle pela metade.
+
+    A idempotência não protege disso — a chave é `ativo+timeframe+ts+padraoId`, e padrões
+    diferentes não colidem. O que protege é não olhar para o candle antes de ele acabar.
+
+    Um candle que abre em `t` fecha em `t + duração`; só entra se `t + duração <= agora`.
+    É a mesma regra de `indice_fechado_em`, aplicada à cauda da série em vez de a uma
+    busca — e é a mesma regra 2 do CLAUDE.md, que já tinha custado duas correções.
+    """
+    if not serie.candles:
+        return serie
+    limite = agora or datetime.now()
+    duracao = timedelta(minutes=serie.timeframe.value)
+    fim = len(serie.candles)
+    while fim > 0 and serie.candles[fim - 1].ts + duracao > limite:
+        fim -= 1
+    if fim == len(serie.candles):
+        return serie
+    return Serie(serie.ativo, serie.timeframe, serie.candles[:fim])
+
+
 def calcular_vies(
     series: dict[Timeframe, Serie], ts: datetime, lim: Limiares = PADRAO
 ) -> Vies:

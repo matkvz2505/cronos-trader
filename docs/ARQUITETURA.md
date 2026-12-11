@@ -53,6 +53,26 @@ A tendência é decidida por três evidências combinadas, não por uma:
 Se ADX indica lateralidade, o contexto retorna `LATERAL` e os padrões de reversão perdem a
 maior parte do peso — não há tendência para reverter.
 
+`LATERAL` sai por **dois motivos diferentes**, e distingui-los importa para a tela: falta
+de força (`ADX < 20`) ou indefinição (ADX forte, mas EMA e Dow apontando para lados
+opostos). `Contexto.concordancia` registra qual foi — `1.0` as duas confirmam, `0.6` só
+uma aponta direção e a tendência vale menos, `0.0` sem tendência a declarar.
+
+### `adx` e `forca_tendencia` são escalas diferentes
+
+`Contexto` carrega as duas de propósito:
+
+| campo | escala | para quê |
+|---|---|---|
+| `adx` | 0..100, a mesma do limiar 20 | comparar com o limiar, e com o ADX da plataforma do usuário |
+| `forca_tendencia` | 0..1 | entrar no score: `(adx − 20) ÷ 20`, × `concordancia` |
+
+Elas viveram colapsadas num número só na apresentação, e o resultado foi uma contradição
+real: o painel escrevia `ADX: 10% de força · abaixo de 20 o contexto vira LATERAL` numa
+linha rotulada como tendência de alta. Quem lê compara 10 com 20 e conclui que o motor se
+contradiz. Não se contradizia — 10% de força era um ADX de 22. **Ao exibir um número ao
+lado de um limiar, os dois têm que estar na mesma escala.**
+
 O contexto também classifica **regime de volatilidade** (ATR atual vs média do ATR) e a
 **janela do pregão** (ver tabela em [FONTES-DE-DADOS.md](FONTES-DE-DADOS.md)).
 

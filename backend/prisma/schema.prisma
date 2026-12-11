@@ -131,11 +131,31 @@ model Sinal {
   status      StatusSinal @default(ABERTO)
   precoSaida  Decimal?    @db.Decimal(14, 2)
   resultadoPontos Decimal? @db.Decimal(14, 2)
+
+  /// Resultado em R **líquido de custo**, gravado pelo motor ao fechar o sinal.
+  ///
+  /// Existe porque o backend estava recalculando a expectância por conta própria —
+  /// `ALVO → +rr`, `STOP → −1` — e isso diverge do motor em três frentes: usa o R:R
+  /// PLANEJADO em vez do resultado que aconteceu, assume preenchimento exato no alvo e
+  /// no stop, e não desconta custo nenhum. Era o número que a tela chamava de
+  /// "expectância medida".
+  ///
+  /// Quem sabe converter pontos em reais é `instrumentos.py` (um ponto de WDO vale 50×
+  /// um de WIN), e duplicar essa tabela no Node é a receita de duas implementações
+  /// divergindo em uma semana. Por isso o valor é calculado no Python e só lido aqui.
+  resultadoR  Decimal? @db.Decimal(8, 4)
+
+  /// Atrito daquela operação em múltiplos do risco. Guardado junto porque a diferença
+  /// entre `resultadoPontos/riscoPontos` e `resultadoR` é exatamente ele, e sem o campo
+  /// a tela não consegue explicar de onde veio a diferença.
+  custoR      Decimal? @db.Decimal(8, 4)
+
   fechadoEm   DateTime?
 
   criadoEm DateTime @default(now())
 
   anotacoes AnotacaoSinal[]
+  acompanhamentos AcompanhamentoSinal[]
 
   // Idempotência da emissão: o motor pode reprocessar o mesmo candle (restart do
   // coletor, reprocessamento manual) e não pode nascer sinal duplicado.
@@ -143,6 +163,84 @@ model Sinal {
   @@index([status, ts(sort: Desc)])
   @@index([ativo, ts(sort: Desc)])
   @@map("sinais")
+}
+
+/// Agressão comprador × vendedor consolidada por candle — a leitura de fluxo.
+///
+/// **Consolidado na coleta, não tick a tick.** Um pregão de WDO passa de 100 mil
+/// negócios; guardar todos cresceria o banco em ordens de grandeza para servir a uma
+/// pergunta que é sempre por candle. O que se perde é reprocessar a classificação depois,
+/// e isso é aceitável: quando a bolsa carimba o lado (`TICK_FLAG_BUY`/`SELL`) não há o
+/// que reprocessar, e quando não carimba o dado já nasce aproximado.
+///
+/// Tabela separada de `Candle` de propósito. O fluxo depende de tick a tick, que nem toda
+/// corretora entrega e que pode faltar em janelas inteiras; embutir as colunas em
+/// `candles` obrigaria a distinguir "zero negócios" de "não coletado" com NULL espalhado
+/// pela tabela mais quente do banco.
+model FluxoCandle {
+  ativo     String
+  timeframe String
+  ts        DateTime
+
+  volumeCompra Decimal @db.Decimal(16, 2)
+  volumeVenda  Decimal @db.Decimal(16, 2)
+  negocios     Int
+
+  /// `flags` (a bolsa carimbou quem agrediu) ou `tick_rule` (inferido por nós).
+  ///
+  /// Nunca apresentar os dois com a mesma confiança na tela: `tick_rule` erra em mercado
+  /// rápido e em negócio no meio do spread. É a mesma disciplina que separa o prior do
+  /// ebook de uma medição.
+  fonte String
+
+  criadoEm DateTime @default(now())
+
+  @@id([ativo, timeframe, ts])
+  @@index([ativo, timeframe, ts(sort: Desc)])
+  @@map("fluxo_candles")
+}
+
+/// Um comentário da IA sobre uma operação viva, num marco.
+///
+/// **Quatro por operação, não um por candle.** Comentar a cada 5 minutos custa ~25 mil
+/// tokens por leitura — mais de cem chamadas por trade num pregão de 9 horas — e produz
+/// repetição: entre dois candles quietos o modelo não tem o que dizer de novo e diz mesmo
+/// assim. Texto que sempre aparece deixa de carregar informação e treina o operador a
+/// ignorar o painel.
+///
+/// Os marcos são `nasceu`, `acionou`, `meio_caminho` e `desfecho`. A regra de qual deles
+/// dispara mora em `ai/trader_ai/acompanhamento.py` — o backend só lê esta tabela.
+///
+/// A unicidade por `(sinalId, marco)` é o que impede o `meio_caminho` de disparar a cada
+/// candle enquanto o preço oscila em torno da metade do caminho, que é justamente quando
+/// ele mais oscila.
+model AcompanhamentoSinal {
+  id      String @id @default(uuid())
+  sinalId String
+  sinal   Sinal  @relation(fields: [sinalId], references: [id], onDelete: Cascade)
+
+  marco   String
+  leitura String @db.Text
+  atencao String @db.Text
+
+  /// Onde o preço estava, em múltiplos do risco, no instante do comentário.
+  /// Guardado junto porque a leitura sem o número vira frase solta na revisão do dia.
+  progressoR Decimal @db.Decimal(8, 4)
+
+  /// Volume do candle contra a média recente. É `tick_volume` — contagem de negócios,
+  /// **sem separar compra de venda**. Distinguir agressão compradora de vendedora exigiria
+  /// coletar tick a tick com flags, que é outro coletor. O nome não promete o que o dado
+  /// não entrega.
+  volumeRelativo Decimal @db.Decimal(8, 3)
+
+  modelo String
+  tokens Int    @default(0)
+
+  criadoEm DateTime @default(now())
+
+  @@unique([sinalId, marco])
+  @@index([sinalId, criadoEm])
+  @@map("acompanhamentos_sinal")
 }
 
 /// Detecção de padrão sem decisão de trade — alimenta as marcações do gráfico.

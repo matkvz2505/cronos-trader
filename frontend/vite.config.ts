@@ -1,6 +1,8 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+// `defineConfig` sai do `vitest/config` e não do `vite`: é a versão que conhece o bloco
+// `test`. Com o import do `vite` puro o TypeScript recusa a chave.
+import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -29,5 +31,14 @@ export default defineConfig({
         },
       },
     },
+  },
+  test: {
+    environment: 'jsdom',
+    setupFiles: ['./src/testes/preparo.ts'],
+    // Sem isto o `expect` do vitest não conhece os matchers de DOM do jest-dom, e o
+    // erro que aparece é "expect(...).toBeInTheDocument is not a function" — que soa
+    // como dependência faltando quando na verdade é só o setup não ter rodado.
+    globals: false,
+    include: ['src/**/*.teste.{ts,tsx}'],
   },
 });

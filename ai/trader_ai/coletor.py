@@ -94,6 +94,21 @@ def ciclo(fonte, ativos: list[str], capital: float, barras: int, verboso: bool) 
 
             gravados = persistencia.gravar_candles(serie_mt5)
 
+            # Fluxo: agressão comprador × vendedor, lida tick a tick e consolidada por
+            # candle. Só no gatilho operacional — em 60min a janela de ticks seria de
+            # dias e o volume de dados não se paga.
+            #
+            # Falha aqui NUNCA derruba o ciclo: sem fluxo o motor opera igual, só perde
+            # uma camada de leitura. Nem toda corretora entrega tick a tick, e trocar um
+            # acréscimo por uma parada de coleta seria péssimo negócio.
+            fluxo_gravado = 0
+            if tf is Timeframe.M5:
+                try:
+                    fluxo_gravado = persistencia.gravar_fluxo(ativo, tf, fonte.fluxo(ativo, tf))
+                except Exception as erro:  # noqa: BLE001
+                    if verboso:
+                        print(f"  {ativo} fluxo indisponivel: {str(erro)[:90]}")
+
             # Relê do banco: a série do MT5 tem só as últimas `barras`, e o motor precisa
             # de histórico mais longo para ATR, tendência e pivôs terem sentido.
             serie = persistencia.ler_candles(ativo, tf, limite=5000)
@@ -104,48 +119,73 @@ def ciclo(fonte, ativos: list[str], capital: float, barras: int, verboso: bool) 
 
             padroes.CALIBRACAO.update(persistencia.carregar_calibracao(ativo, tf))
 
-            # Só o gatilho de 5min emite sinal. Os timeframes maiores existem no banco
-            # para formar o viés e alimentar o gráfico — emitir sinal em todos eles
-            # geraria quatro versões do mesmo trade.
-            if tf is Timeframe.M5:
-                analise = analisar(serie, capital=capital, ultimos=30)
-                vies = analise.vies.descrever() if analise.vies else None
+            # Todos os timeframes emitem sinal, cada um com o seu próprio gatilho.
+            #
+            # Durante meses só o de 5min emitia, com a justificativa de que "emitir em
+            # todos geraria quatro versões do mesmo trade". A premissa não se sustentou na
+            # medição: em 13/08 os tempos maiores produziram 23 detecções no WDO e no WIN,
+            # nenhuma delas sequer avaliada para entrada — não eram cópias do gatilho de
+            # 5min, eram setups próprios que ninguém olhou.
+            #
+            # Quatro versões do mesmo trade também não é o que acontece: um Engolfo de
+            # Baixa em 60min tem outro stop, outro alvo e outro R:R que o de 5min. É outra
+            # operação, com outro risco. E o `ts` entra na chave de idempotência junto com
+            # o timeframe, então os dois convivem sem colidir.
+            #
+            # O que sobra de verdade no argumento antigo é o risco de a mesma leitura ser
+            # contada quatro vezes no placar. Isso é problema de APRESENTAÇÃO — a tela
+            # agrupa por timeframe — e não justifica cegar o motor em três quartos dos
+            # tempos que ele já coleta.
+            # `ultimos` escala com o timeframe: 30 candles de 5min são 2h30, mas 30 de
+            # 60min são 30 horas — reavaliar isso a cada ciclo seria desperdício. O de
+            # 5min continua com 30; os maiores olham menos candles porque cada um
+            # cobre mais tempo.
+            quantos = {Timeframe.M5: 30, Timeframe.M15: 12, Timeframe.M30: 8}.get(tf, 6)
+            # Limites de risco do dia valem AO VIVO, não só no backtest. Sem isto o
+            # motor seguia emitindo depois do sétimo trade e depois de estourar a perda
+            # diária — os dois freios existiam e não freavam nada em produção.
+            estado = persistencia.estado_do_dia(ativo, capital)
+            analise = analisar(serie, capital=capital, ultimos=quantos, estado=estado)
+            for motivo in estado.bloqueios():
+                if verboso:
+                    print(f"  {ativo}: {motivo} — sem novas entradas hoje")
+            vies = analise.vies.descrever() if analise.vies else None
 
-                # A análise SEMPRE roda e as detecções SEMPRE são gravadas — é delas que
-                # vivem o gráfico anotado, a Sala e a vigilância. O que a virada de
-                # contrato suspende é só a emissão de entrada: operar o contrato que
-                # vence é operar book vazio, e o que tem liquidez negocia noutro nível de
-                # preço. Mesma regra que o backtest aplica ao descartar a janela.
-                #
-                # Suspender a análise inteira aqui deixaria o ativo cego na tela por dois
-                # dias, sem que nada indicasse o motivo — foi o que aconteceu em 10/08.
-                emitir = not em_rollover(ativo, serie[-1].ts.date())
+            # A análise SEMPRE roda e as detecções SEMPRE são gravadas — é delas que
+            # vivem o gráfico anotado, a Sala e a vigilância. O que a virada de
+            # contrato suspende é só a emissão de entrada: operar o contrato que
+            # vence é operar book vazio, e o que tem liquidez negocia noutro nível de
+            # preço. Mesma regra que o backtest aplica ao descartar a janela.
+            #
+            # Suspender a análise inteira aqui deixaria o ativo cego na tela por dois
+            # dias, sem que nada indicasse o motivo — foi o que aconteceu em 10/08.
+            emitir = not em_rollover(ativo, serie[-1].ts.date())
 
-                novos = 0
-                if emitir:
-                    novos = persistencia.gravar_sinais(analise.sinais, vies, analise.teses)
-                elif verboso:
-                    print(f"  {ativo} em rollover — {len(analise.sinais)} sinal(is) não emitido(s)")
-
-                persistencia.gravar_deteccoes(ativo, tf, analise.deteccoes, serie)
-                mudancas = persistencia.atualizar_sinais_abertos(ativo, tf, serie)
-
-                if novos or mudancas or verboso:
-                    marca = datetime.now().strftime("%H:%M:%S")
-                    partes = [f"{gravados} candles"]
-                    if novos:
-                        partes.append(f"{novos} SINAIS NOVOS")
-                    if mudancas:
-                        partes.append(", ".join(f"{k}={v}" for k, v in mudancas.items()))
-                    print(f"  [{marca}] {ativo} {tf.rotulo}: {' · '.join(partes)}")
-
-                for sinal in (analise.sinais[-3:] if emitir else []):
-                    # ASCII puro: o console do Windows roda em CP1252 e um `→` aqui
-                    # levantava UnicodeEncodeError, que o catch-all do laço transformava
-                    # em "erro no ciclo" — e o ciclo inteiro morria por causa de uma seta.
-                    print(f"      -> {sinal.resumo()}")
+            novos = 0
+            if emitir:
+                novos = persistencia.gravar_sinais(analise.sinais, vies, analise.teses)
             elif verboso:
-                print(f"  {ativo} {tf.rotulo}: {gravados} candles")
+                print(f"  {ativo} em rollover — {len(analise.sinais)} sinal(is) não emitido(s)")
+
+            persistencia.gravar_deteccoes(ativo, tf, analise.deteccoes, serie)
+            mudancas = persistencia.atualizar_sinais_abertos(ativo, tf, serie)
+
+            if novos or mudancas or verboso:
+                marca = datetime.now().strftime("%H:%M:%S")
+                partes = [f"{gravados} candles"]
+                if novos:
+                    partes.append(f"{novos} SINAIS NOVOS")
+                if mudancas:
+                    partes.append(", ".join(f"{k}={v}" for k, v in mudancas.items()))
+                if fluxo_gravado:
+                    partes.append(f"fluxo={fluxo_gravado}")
+                print(f"  [{marca}] {ativo} {tf.rotulo}: {' · '.join(partes)}")
+
+            for sinal in (analise.sinais[-3:] if emitir else []):
+                # ASCII puro: o console do Windows roda em CP1252 e um `→` aqui
+                # levantava UnicodeEncodeError, que o catch-all do laço transformava
+                # em "erro no ciclo" — e o ciclo inteiro morria por causa de uma seta.
+                print(f"      -> {sinal.resumo()}")
 
 
 def main(argv: list[str] | None = None) -> int:

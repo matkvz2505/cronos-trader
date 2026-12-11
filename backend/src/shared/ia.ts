@@ -131,6 +131,38 @@ export const ia = {
       body: JSON.stringify({ ativo, timeframe, capital, persistir }),
     }),
 
+  /**
+   * A IA olhando as operações vivas, nos marcos.
+   *
+   * Chamada a cada virada de candle e quase sempre não faz nada — o motor só comenta
+   * quando um marco dispara, e cada marco é único por operação. Devolve `comentados: 0`
+   * na esmagadora maioria dos ciclos, e isso é o comportamento esperado.
+   */
+  acompanhar: (ativo: string) =>
+    chamar<{ ativo: string; comentados: number; itens: unknown[]; erros: string[] }>(
+      '/acompanhar',
+      { method: 'POST', body: JSON.stringify({ ativo }) },
+    ),
+
+  /**
+   * O funil visível: todo setup recente, em todos os tempos, e onde cada um morreu.
+   *
+   * Caro de propósito — varre quatro timeframes. Chamado na virada de candle, não a cada
+   * ciclo de WebSocket.
+   */
+  vigilancia: (ativo: string, capital = 20_000) =>
+    chamar<Record<string, unknown>>('/vigilancia', {
+      method: 'POST',
+      body: JSON.stringify({ ativo, capital }),
+    }),
+
+  /** A régua do dia: máx/mín de ontem, VWAP, POC, números redondos, gap. */
+  regua: (ativo: string) =>
+    chamar<Record<string, unknown>>('/regua', {
+      method: 'POST',
+      body: JSON.stringify({ ativo }),
+    }),
+
   backtest: (payload: {
     ativo: string;
     timeframe: string;
